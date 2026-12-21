@@ -13,9 +13,46 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import wikisource_publish as workflow
+from publisher.coverage import prepare_coverage
+
+
+def fixture_pdf(path, count=1):
+    """Use a real, locally generated PDF so page-count checks run in these tests."""
+    pages = [Image.new("RGB", (7, 5), "white") for _ in range(count)]
+    pages[0].save(path, save_all=True, append_images=pages[1:])
+
+
+def reviewed_sources(md, pdf, *, count=1, image_page=1, parts=()):
+    """Prepare the independent scan-marked test source and its review before a workflow call."""
+    source = md.parent / "transcript.md"
+    review = md.parent / "review.json"
+    contents = [md.parent / part["markdown"] for part in parts] or [md]
+    text = "\n\n".join(path.read_text(encoding="utf-8").strip("\n") for path in contents)
+    chunks = [text] + [""] * (count - 1)
+    if image_page > 1:
+        pos = text.index("![")
+        chunks[0], chunks[image_page - 1] = text[:pos], text[pos:]
+    source.write_text("".join(f"<!-- scan {n} -->\n{chunk}" for n, chunk in enumerate(chunks, 1)),
+                      encoding="utf-8")
+    pages = {}
+    for n, chunk in enumerate(chunks, 1):
+        kind = "text" if chunk else "blank"
+        if "![" in chunk:
+            kind = "mixed" if n == 1 else "image"
+        pages[str(n)] = {"kind": kind, "evidence": f"測試底本第 {n} 張，類別 {kind}。"}
+    review.write_text(json.dumps({"pdf_sha256": workflow.digest(pdf), "markdown_sha256": workflow.digest(source),
+                                  "pages": pages, "parts": parts}), encoding="utf-8")
+    return dict(source_markdown=str(source), source_pdf=str(pdf), review=str(review))
+
+
+def bind_coverage(case, job, *, image_page=1):
+    args = argparse.Namespace(**reviewed_sources(case.md, case.pdf, count=case.page_count, image_page=image_page))
+    job["coverage"] = prepare_coverage(args, job["pdf"], case.md, job["title"], job["metadata"], case.work)
 
 
 class PublishWorkflowTests(unittest.TestCase):
+    page_count = 1
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="wikisource-workflow-test-")
         self.addCleanup(self.temp.cleanup)
@@ -25,7 +62,7 @@ class PublishWorkflowTests(unittest.TestCase):
         self.md = self.root / "book.md"
         self.md.write_text("# 測試書\n\n淸字[疑]原文。\n", encoding="utf-8")
         self.pdf = self.root / "book.pdf"
-        self.pdf.write_bytes(b"%PDF-1.4\nlocal test fixture\n%%EOF\n")
+        fixture_pdf(self.pdf, self.page_count)
         self.png = self.root / "scan-001.png"
         Image.new("RGB", (7, 5), "red").save(self.png)
         self.metadata = {
@@ -39,7 +76,7 @@ class PublishWorkflowTests(unittest.TestCase):
         self.missing = {"title": "測試書", "missing": True, "content": "", "revid": None,
                         "timestamp": None, "pageid": None, "url": "https://example.invalid/book"}
 
-    def make_job(self, *, image=False, local_pdf=False):
+    def make_job(self, *, image=False, local_pdf=False, image_page=1):
         if image:
             self.md.write_text("# 測試書\n\n淸字[疑]原文。\n\n![圖](scan-001.png)\n")
         pdf = workflow.file_record(self.pdf)
@@ -58,9 +95,10 @@ class PublishWorkflowTests(unittest.TestCase):
                           requested_filename="Existing image.png", commons_filename="Existing image.png",
                           scan_page=1, status="reused")
             images.append(record)
-        job = {"schema_version": 1, "status": "prepared", "title": "測試書",
+        job = {"schema_version": 2, "status": "prepared", "title": "測試書",
                "markdown": workflow.file_record(self.md), "metadata": dict(self.metadata),
                "pdf": pdf, "images": images, "base_page": dict(self.missing), "categories": []}
+        bind_coverage(self, job, image_page=image_page)
         workflow.render_job(job, self.work)
         return job
 
@@ -107,12 +145,15 @@ class PublishWorkflowTests(unittest.TestCase):
         factory.assert_not_called()
 
     def test_reviewed_scan_page_overrides_filename_guess(self):
-        job = self.make_job(image=True)
+        self.page_count = 27
+        fixture_pdf(self.pdf, self.page_count)
+        job = self.make_job(image=True, image_page=27)
         metadata = dict(self.metadata, image_scan_pages={'scan-001.png': 27})
         self.metadata_path.write_text(json.dumps(metadata))
         commons, wiki = self.fake_clients(job)
         args = argparse.Namespace(markdown=str(self.md), pdf='File:Existing source.pdf',
-            metadata=str(self.metadata_path), title=None, workdir=str(self.work), offline_validation=True)
+            metadata=str(self.metadata_path), title=None, workdir=str(self.work), offline_validation=True,
+            **reviewed_sources(self.md, self.pdf, count=self.page_count, image_page=27))
         with patch.object(workflow, 'clients', return_value=(commons, wiki)), patch.object(workflow, 'emit'):
             workflow.prepare(args)
         prepared = json.loads((self.work / 'job.json').read_text())
@@ -143,7 +184,8 @@ class PublishWorkflowTests(unittest.TestCase):
         self.pdf.write_bytes(self.pdf.read_bytes() + b"new fixture version\n")
         commons, wiki = self.fake_clients(job)
         args = argparse.Namespace(markdown=str(self.md), pdf=str(self.pdf), metadata=str(self.metadata_path),
-                                  title=None, workdir=str(self.work), offline_validation=True)
+                                  title=None, workdir=str(self.work), offline_validation=True,
+                                  **reviewed_sources(self.md, self.pdf))
         with patch.object(workflow, "clients", return_value=(commons, wiki)), patch.object(workflow, "emit"):
             workflow.prepare(args)
         refreshed = json.loads((self.work / "job.json").read_text())
@@ -245,9 +287,13 @@ class PublishWorkflowTests(unittest.TestCase):
         self.metadata_path.write_text(json.dumps(metadata, ensure_ascii=False))
         job = self.make_job()
         commons, wiki = self.fake_clients(job)
+        (self.root / "root.md").write_text("# 測試書\n\n序文。\n", encoding="utf-8")
+        parts = [{"title": "測試書", "markdown": "root.md", "workdir": "root-package"},
+                 {"title": metadata["title"], "markdown": self.md.name, "workdir": self.work.name}]
         args = argparse.Namespace(markdown=str(self.md), pdf="File:Existing source.pdf",
                                   metadata=str(self.metadata_path), title=None,
-                                  workdir=str(self.work), offline_validation=True)
+                                  workdir=str(self.work), offline_validation=True,
+                                  **reviewed_sources(self.md, self.pdf, parts=parts))
         with patch.object(workflow, "clients", return_value=(commons, wiki)), patch.object(workflow, "emit"):
             workflow.prepare(args)
         pub = (self.work / "publication.wikitext").read_text(encoding="utf-8")
@@ -284,14 +330,21 @@ class PublishWorkflowTests(unittest.TestCase):
         self.metadata_path.write_text(json.dumps(metadata, ensure_ascii=False))
         job = self.make_job()
         commons, wiki = self.fake_clients(job)
+        parts = [{"title": "測試書", "markdown": self.md.name, "workdir": self.work.name}]
+        for n, heading in enumerate(("第一編", "第二編"), 1):
+            path = self.root / f"part{n}.md"
+            path.write_text(f"## {heading}\n\n正文。\n", encoding="utf-8")
+            parts.append({"title": "測試書/" + heading, "markdown": path.name, "workdir": f"package{n}"})
         args = argparse.Namespace(markdown=str(self.md), pdf="File:Existing source.pdf",
                                   metadata=str(self.metadata_path), title=None,
-                                  workdir=str(self.work), offline_validation=True)
+                                  workdir=str(self.work), offline_validation=True,
+                                  **reviewed_sources(self.md, self.pdf, parts=parts))
         with patch.object(workflow, "clients", return_value=(commons, wiki)), patch.object(workflow, "emit"):
             with self.assertRaisesRegex(workflow.PublicationError, "substantive"):
                 workflow.prepare(args)
 
         self.md.write_text("# 測試書\n\n## 序言\n\n本書成於宣統二年。\n", encoding="utf-8")
+        vars(args).update(reviewed_sources(self.md, self.pdf, parts=parts))
         with patch.object(workflow, "clients", return_value=(commons, wiki)), patch.object(workflow, "emit"):
             workflow.prepare(args)
         pub = (self.work / "publication.wikitext").read_text(encoding="utf-8")
@@ -320,7 +373,8 @@ class PublishWorkflowTests(unittest.TestCase):
         commons, wiki = self.fake_clients(job)
         args = argparse.Namespace(markdown=str(self.md), pdf="File:Existing source.pdf",
                                   metadata=str(self.metadata_path), title=None,
-                                  workdir=str(self.work), offline_validation=False)
+                                  workdir=str(self.work), offline_validation=False,
+                                  **reviewed_sources(self.md, self.pdf))
         with patch.object(workflow, "clients", return_value=(commons, wiki)), patch.object(workflow, "emit"):
             workflow.prepare(args)
         report = json.loads((self.work / "conversion-validation.json").read_text(encoding="utf-8"))

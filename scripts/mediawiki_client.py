@@ -22,6 +22,8 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
+from privacy_guard import PrivacyViolationError, check_outbound_mapping
+
 
 WIKISOURCE_API = "https://zh.wikisource.org/w/api.php"
 COMMONS_API = "https://commons.wikimedia.org/w/api.php"
@@ -45,6 +47,19 @@ class AuthenticationError(MediaWikiError):
 
 class ConflictError(MediaWikiError):
     pass
+
+
+class PrivacyGuardError(MediaWikiError):
+    """Outbound edit or upload was blocked before transmission to protect off-wiki privacy."""
+
+    def __init__(self, message: str, *, field: str = "", reason: str = "privacy-blocked"):
+        self.field = field
+        self.reason = reason
+        super().__init__("privacy-blocked", message)
+
+
+class TalkPageGuardError(MediaWikiError):
+    """Talk-page edit was blocked to preserve others' comments and enforce signatures."""
 
 
 class AmbiguousWriteError(MediaWikiError):
@@ -331,6 +346,7 @@ class MediaWikiClient:
                 "url": info.get("url"), "description_url": info.get("descriptionurl") or self._url(canonical),
                 "sha1": normalize_sha1(info["sha1"]) if info.get("sha1") else None,
                 "width": info.get("width"), "height": info.get("height"), "size": info.get("size"),
+                "pagecount": info.get("pagecount"),
                 "extmetadata": info.get("extmetadata", {}), "mime": info.get("mime"),
                 "timestamp": info.get("timestamp")}
 
@@ -397,14 +413,98 @@ class MediaWikiClient:
                 "revid": page["revid"], "old_revid": old_revid, "timestamp": page["timestamp"],
                 "url": page["url"], "recovered": status == "recovered", "warnings": warnings or {}}
 
-    def edit(self, title, text, summary, base_revision=None, base_timestamp=None, create_only=False):
-        """Full-page edit guarded by revision and existence, never blind retry.
+    def _check_outbound_privacy(self, fields: dict[str, str | None], *, forge_url_fields=()) -> None:
+        allowed = (self.username.split("@", 1)[0] if self.username else None) or self._authenticated_name
+        try:
+            check_outbound_mapping(
+                fields,
+                allowed_wiki_user=allowed,
+                forge_url_fields=forge_url_fields,
+            )
+        except PrivacyViolationError as exc:
+            raise PrivacyGuardError(str(exc), field=exc.field, reason=exc.reason) from exc
+
+    @staticmethod
+    def _is_talk_title(title: str) -> bool:
+        if ":" not in (title or ""):
+            return False
+        prefix = title.split(":", 1)[0].strip().replace("_", " ").casefold()
+        return (
+            prefix == "talk"
+            or prefix.endswith(" talk")
+            or prefix.endswith("討論")
+            or prefix.endswith("讨论")
+            or prefix in {"討論", "讨论"}
+        )
+
+    @classmethod
+    def _check_talk_page_edit(
+        cls,
+        title: str,
+        before_text: str | None,
+        new_text: str,
+        *,
+        allow_talk_rewrite: bool = False,
+    ) -> None:
+        """Enforce Wikisource talk-page etiquette: preserve others' comments, no silent redirects, sign prose."""
+        if not cls._is_talk_title(title):
+            return
+        prior = (before_text or "").strip()
+        if prior and re.match(r"^\s*#(?:REDIRECT|重定向)\b", new_text, re.IGNORECASE):
+            raise TalkPageGuardError(
+                "talk-redirect-blocked",
+                "Refusing to replace a non-empty talk page with a redirect; discuss with the community first",
+            )
+        before_lines = [line.strip() for line in (before_text or "").splitlines() if line.strip()]
+        new_lines = [line.strip() for line in new_text.splitlines() if line.strip()]
+        added_lines: list[str] = []
+        if prior:
+            pos = 0
+            for line in new_lines:
+                if pos < len(before_lines) and line == before_lines[pos]:
+                    pos += 1
+                else:
+                    added_lines.append(line)
+            if pos < len(before_lines) and not allow_talk_rewrite:
+                raise TalkPageGuardError(
+                    "talk-overwrite-blocked",
+                    "Talk-page edit would remove or alter existing content; append a new section or reply in place without deleting others' comments",
+                )
+        else:
+            added_lines = list(new_lines)
+
+        # Strip standalone {{Textinfo ...}} template blocks (Textinfo itself does not require ~~~~).
+        added_blob = "\n".join(added_lines)
+        non_textinfo = re.sub(r"\{\{\s*Textinfo\b[\s\S]*?\}\}", "", added_blob, flags=re.IGNORECASE).strip()
+        if non_textinfo and not re.match(r"^\s*#(?:REDIRECT|重定向)\b", non_textinfo, re.IGNORECASE):
+            if "~~~~" not in non_textinfo:
+                raise TalkPageGuardError(
+                    "talk-missing-signature",
+                    "New talk-page comment or explanation must include a ~~~~ signature",
+                )
+
+    def edit(
+        self,
+        title,
+        text,
+        summary,
+        base_revision=None,
+        base_timestamp=None,
+        create_only=False,
+        *,
+        allow_talk_rewrite=False,
+    ):
+        """Full-page edit guarded by revision, existence, privacy and talk-page rules, never blind retry.
 
         ``create_only=False`` means *update only*, never implicit creation.
         Omitted base_revision is taken from the preflight read. A timeout is
         considered recovered only if a new read matches ``text``, allowing
         terminal LF characters to be removed by MediaWiki when saving.
         """
+        self._check_outbound_privacy(
+            {"title": title, "text": text, "summary": summary},
+            forge_url_fields=("summary",),
+        )
         self._ensure_auth()
         before = self.page(title)
         if not before["missing"] and _edit_text_equal(before["content"], text):
@@ -419,6 +519,12 @@ class MediaWikiClient:
             raise ConflictError("editconflict", "Page revision changed since the proposal was prepared")
         if base_timestamp is not None and before["timestamp"] != base_timestamp:
             raise ConflictError("editconflict", "Page timestamp changed since the proposal was prepared")
+        self._check_talk_page_edit(
+            before["title"],
+            None if before["missing"] else before["content"],
+            text,
+            allow_talk_rewrite=allow_talk_rewrite,
+        )
         params = {"action": "edit", "title": before["title"], "text": text, "summary": summary,
                   "watchlist": "nochange", **self._write_params()}
         if create_only:
@@ -451,6 +557,50 @@ class MediaWikiClient:
                 "timestamp": result.get("newtimestamp", before["timestamp"]), "url": before["url"]}
         status = "noop" if "nochange" in result else ("created" if before["missing"] else "edited")
         return self._edit_result(page, status, before["revid"], self._redact(data.get("warnings", {})))
+
+    def append_talk_section(self, title: str, heading: str, body: str, summary: str | None = None):
+        """Append a signed new section to a talk page without modifying any existing content."""
+        if not self._is_talk_title(title):
+            raise TalkPageGuardError("not-talk-page", "append_talk_section requires a talk-namespace title")
+        clean_heading = (heading or "").strip()
+        clean_body = (body or "").strip()
+        if not clean_heading or not clean_body:
+            raise ValueError("heading and body must be non-empty")
+        if "~~~~" not in clean_body:
+            raise TalkPageGuardError("talk-missing-signature", "Talk-page section body must include ~~~~")
+        effective_summary = (summary or f"/* {clean_heading} */ 新章節").strip()
+        self._check_outbound_privacy(
+            {"title": title, "heading": clean_heading, "text": clean_body, "summary": effective_summary},
+            forge_url_fields=("summary",),
+        )
+        self._ensure_auth()
+        before = self.page(title)
+        params = {
+            "action": "edit",
+            "title": before["title"],
+            "section": "new",
+            "sectiontitle": clean_heading,
+            "text": clean_body,
+            "summary": effective_summary,
+            "watchlist": "nochange",
+            **self._write_params(),
+        }
+        data = self.request(params, post=True)
+        result = data.get("edit", {})
+        if result.get("result") != "Success":
+            if result.get("captcha"):
+                raise MediaWikiError("captcha-required", "Edit requires an interactive CAPTCHA")
+            if result.get("code"):
+                raise self._api_error(result)
+            raise AmbiguousWriteError("incomplete-edit-response")
+        page = {
+            "title": result.get("title", before["title"]),
+            "pageid": result.get("pageid", before["pageid"]),
+            "revid": result.get("newrevid", before["revid"]),
+            "timestamp": result.get("newtimestamp", before["timestamp"]),
+            "url": before["url"],
+        }
+        return self._edit_result(page, "appended", before["revid"], self._redact(data.get("warnings", {})))
 
     @staticmethod
     def _upload_result(info, status, warnings=None):
@@ -491,6 +641,10 @@ class MediaWikiClient:
         Unknown chunk responses stop with a checkpoint, without replaying bytes.
         """
         path = Path(path)
+        self._check_outbound_privacy(
+            {"filename": filename, "description": description, "comment": comment},
+            forge_url_fields=("description", "comment"),
+        )
         filesize = path.stat().st_size
         if not path.is_file() or filesize <= 0 or filesize > 5_368_709_120:
             raise ValueError("Upload must be a nonempty regular file of at most 5 GiB")

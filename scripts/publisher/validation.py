@@ -132,7 +132,7 @@ def validate_body(job: dict, work: Path, wiki) -> dict:
 def validate_pdf_embeds(parsed_html: str, job: dict) -> bool:
     """Verify actual rendered PDF thumbnail page numbers and ordering against expected embeds."""
     expected = [im["page"] for im in job["image_order"] if "page" in im]
-    if not expected:
+    if not expected and not job.get("metadata", {}).get("cover_pdf_page"):
         return True
     pdf_name = job["pdf"]["filename"].replace("_", " ")
 
@@ -156,5 +156,6 @@ def validate_pdf_embeds(parsed_html: str, job: dict) -> bool:
     reader.feed(parsed_html)
     meta = job.get("metadata", {})
     has_header_pdf_thumb = not (meta.get("cover_image") or meta.get("omit_pdf_thumb"))
-    target_pages = [1, *expected] if has_header_pdf_thumb else expected
+    cover = meta.get("cover_pdf_page")
+    target_pages = [cover or 1, *expected] if cover or has_header_pdf_thumb else expected
     return reader.pages == target_pages

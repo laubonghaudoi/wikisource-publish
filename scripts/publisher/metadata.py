@@ -160,8 +160,12 @@ def validate_metadata_structure(title: str, metadata: dict) -> None:
         _validate_single_line_str(metadata["edit_summary"], "metadata.edit_summary")
     if metadata.get("override_collector") is not None:
         _validate_single_line_str(metadata["override_collector"], "metadata.override_collector")
+        if metadata.get("lawmaker") or metadata.get("override_author"):
+            raise PublicationError("Cannot combine metadata.override_collector with metadata.lawmaker or metadata.override_author.")
+    if metadata.get("override_author") is not None:
+        _validate_single_line_str(metadata["override_author"], "metadata.override_author")
         if metadata.get("lawmaker"):
-            raise PublicationError("Cannot combine metadata.override_collector with metadata.lawmaker.")
+            raise PublicationError("Cannot combine metadata.override_author with metadata.lawmaker.")
     notes = metadata.get("notes")
     if notes not in (None, "") and _UNESCAPED_FILE_LINK_RE.search(str(notes)):
         raise PublicationError(
@@ -178,7 +182,7 @@ def validate_metadata_structure(title: str, metadata: dict) -> None:
 def missing_required_fields(metadata: dict) -> list[str]:
     """Return missing required bibliographic or licensing metadata keys."""
     missing = []
-    if not (metadata.get("author") or metadata.get("lawmaker") or metadata.get("override_collector")):
+    if not (metadata.get("author") or metadata.get("override_author") or metadata.get("lawmaker") or metadata.get("override_collector")):
         missing.append("author")
     if not metadata.get("license_commons"):
         missing.append("license_commons")
@@ -209,13 +213,15 @@ def make_header(job: dict) -> str:
     fields = {"title": header_title}
     use_collection = bool(meta.get("override_collector")) or meta.get("header_template") == "collection"
     if use_collection:
-        collector = meta.get("override_collector") or meta.get("author") or meta.get("lawmaker")
+        collector = meta.get("override_collector") or meta.get("override_author") or meta.get("author") or meta.get("lawmaker")
         if collector:
             fields["override_collector"] = text_parameter(collector)
+    elif meta.get("lawmaker"):
+        fields["lawmaker"] = text_parameter(meta["lawmaker"])
+    elif meta.get("override_author"):
+        fields["override_author"] = text_parameter(meta["override_author"])
     else:
-        fields["lawmaker" if meta.get("lawmaker") else "author"] = text_parameter(
-            meta.get("lawmaker") or meta["author"]
-        )
+        fields["author"] = text_parameter(meta["author"])
 
     if meta.get("section"):
         fields["section"] = text_parameter(meta["section"].strip())
@@ -229,6 +235,11 @@ def make_header(job: dict) -> str:
     template_name = "Collection header" if use_collection else "header"
     header = "{{" + template_name + "\n" + "".join(f" | {k} = {v}\n" for k, v in fields.items()) + "}}"
 
+    if "cover_pdf_page" in meta:
+        page = meta["cover_pdf_page"]
+        if type(page) is not int or page <= 0 or meta.get("cover_image"):
+            raise PublicationError("封面須對應有效嘅單一 PDF 頁次。")
+        return f"{header}\n\n[[File:{job['pdf']['filename']}|page={page}|frameless|240px|alt={text_parameter(job['title'])}封面]]\n\n"
     if meta.get("cover_image"):
         cover = _strip_prefix(meta["cover_image"].strip(), FILE_PREFIXES)
         return f"{header}\n\n[[File:{cover}|360px|center|{text_parameter(job['title'])}封面]]\n\n"
@@ -243,7 +254,8 @@ def make_subpage_toc(job: dict) -> str:
     if not subpages:
         return ""
     items = validate_subpages(subpages, job["title"])
-    lines = ["== 目錄 =="]
+    heading = (job["metadata"].get("subpages_heading") or "目錄").strip()
+    lines = [f"== {text_parameter(heading)} =="]
     for item in items:
         link = f"[[{item['page']}|{text_parameter(item['label'])}]]"
         lines.append(f"* {link}：{text_parameter(item['summary'])}" if item["summary"] else f"* {link}")
@@ -268,7 +280,7 @@ def description(job: dict, image: dict | None = None) -> str:
     """Build the Commons ``{{Information}}`` and license block for PDF or extracted plates."""
     meta = job["metadata"]
     year = str(meta.get("year", ""))
-    creator = meta.get("author") or meta.get("override_collector") or meta.get("lawmaker") or ""
+    creator = meta.get("override_author") or meta.get("author") or meta.get("override_collector") or meta.get("lawmaker") or ""
     if image is None:
         desc = f"{{{{zh|1={text_parameter(job['title'])}原文掃描。}}}}"
         source = meta.get("source")
@@ -284,6 +296,7 @@ def description(job: dict, image: dict | None = None) -> str:
         )
         source = "[[:File:" + job["pdf"]["filename"] + "]]" + (f"，PDF第{scan}頁。" if scan else "")
         author = meta.get("image_author", "{{unknown|author}}（圖像原作者見所據原書；本檔為掃描圖版。）")
+        author = meta.get("image_authors", {}).get(image.get("target"), author)
     return (
         "=={{int:filedesc}}==\n{{Information\n|description="
         + desc

@@ -33,7 +33,7 @@ class Node:
 
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 BLOCKS = {"p", "div", "blockquote", "pre", "ul", "ol", "li", "table", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"}
-IGNORED_UI = {"toc", "mw-toc", "mw-editsection", "mw-editsection-like", "mw-empty-elt", "mw-file-backlink"}
+IGNORED_UI = {"toc", "mw-toc", "mw-editsection", "mw-editsection-like", "mw-empty-elt", "mw-file-backlink", "reference", "mw-cite-backlink"}
 
 
 class _DOM(HTMLParser):
@@ -141,19 +141,56 @@ def _restore_spaces(text: str, substitutions: dict[str, str]) -> str:
     return text
 
 
-def _without_title(body: str) -> tuple[str, str | None]:
+# Keep the scan syntax in sync with the OCR/collection tools. Never let a
+# standalone HTML comment interrupt a table, footnote or Markdown paragraph.
+SCAN_MARKER_RE = re.compile(r"<!-- scan ([1-9][0-9]*|unknown) -->")
+_SCAN_LINE_RE = re.compile(r"[ \t]*(?:" + SCAN_MARKER_RE.pattern + r")+[ \t]*")
+_SCAN_START_RE = re.compile(r"<!--\s*scan\b", re.I)
+
+
+def strip_scan_markers(body: str) -> str:
+    """Remove only scan markers and their dedicated lines, retaining all other whitespace."""
+    if not _SCAN_START_RE.search(body):
+        return body
+    # A marker inside literal Markdown code would be printed text, not metadata.
+    # Reject ambiguous input rather than silently removing it from an example.
+    if "`" in body or "~~~" in body or re.search(r"(?m)^(?:    |\t)", body):
+        for token in _markdown().parse(body):
+            for part in (token, *(token.children or [])):
+                if part.type in {"code_inline", "code_block", "fence"} and _SCAN_START_RE.search(part.content):
+                    raise ConversionError("Ambiguous scan marker inside literal code")
+    for start in _SCAN_START_RE.finditer(body):
+        if not SCAN_MARKER_RE.match(body, start.start()):
+            number = 1 + body.count("\n", 0, start.start())
+            raise ConversionError(f"Malformed scan marker on line {number}")
+    return "".join(
+        SCAN_MARKER_RE.sub("", line) for line in body.splitlines(keepends=True)
+        if not _SCAN_LINE_RE.fullmatch(line.rstrip("\r\n"))
+    )
+
+
+# Callers preparing a book should specify the actual title. The old no-argument
+# behavior is retained for clients checking artifacts from earlier releases.
+_AUTO_TITLE = object()
+
+
+def _without_title(body: str, *, title=_AUTO_TITLE) -> tuple[str, str | None]:
+    body = strip_scan_markers(body)
+    if title is None:
+        return body, None
     protected, substitutions = _protect_spaces(body)
     tokens = _markdown().parse(protected)
     if tokens and tokens[0].type == "heading_open" and tokens[0].tag == "h1":
         first, last = tokens[0].map
         lines = body.splitlines(keepends=True)
-        title = _restore_spaces(tokens[1].content, substitutions)
-        return "".join(lines[:first] + lines[last:]).lstrip("\r\n"), title
+        heading = _restore_spaces(tokens[1].content, substitutions)
+        if title is _AUTO_TITLE or (heading and heading == title):
+            return "".join(lines[:first] + lines[last:]).lstrip("\r\n"), heading
     return body, None
 
 
 def load_markdown(path) -> tuple[dict, str]:
-    """Read UTF-8 and remove YAML; source_html/convert remove the book H1 once."""
+    """Remove YAML but return the full body, including its title and scan markers."""
     text = Path(path).read_text(encoding="utf-8-sig")
     metadata = {}
     lines = text.splitlines(keepends=True)
@@ -171,22 +208,146 @@ def load_markdown(path) -> tuple[dict, str]:
     return metadata, text
 
 
-def source_html(body: str) -> str:
-    """Render the publication body (excluding the leading book H1) for checks."""
-    body, _ = _without_title(body)
-    protected, substitutions = _protect_spaces(body)
-    return _restore_spaces(_markdown().render(protected), substitutions)
+_FOOTNOTE_DEF_RE = re.compile(r"^\[\^([^\]\s]+)\]:[ \t]*(.+)$")
+_FOOTNOTE_REF_RE = re.compile(r"(`[^`\n]*`)|\[\^([^\]\s]+)\]")
+
+
+def _render_inline_md(text: str) -> str:
+    protected, substitutions = _protect_spaces(text)
+    return _restore_spaces(_markdown().renderInline(protected), substitutions)
+
+
+def _expand_footnotes(body: str) -> tuple[str, dict[str, list["Node | str"]]]:
+    """Expand Markdown footnotes into MediaWiki-compatible reference markers and chapter reference lists."""
+    if "[^" not in body:
+        return body, {}
+
+    lines = body.splitlines()
+    defs: dict[str, str] = {}
+    in_fence = False
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].lstrip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            idx += 1
+            continue
+        m = None if in_fence else _FOOTNOTE_DEF_RE.match(lines[idx])
+        if m:
+            label, content = m.group(1), m.group(2).strip()
+            if label in defs:
+                raise ConversionError(f"Duplicate footnote definition [^{label}]")
+            idx += 1
+            while idx < len(lines) and (lines[idx].startswith("    ") or lines[idx].startswith("\t")):
+                content += " " + lines[idx].strip()
+                idx += 1
+            defs[label] = content
+        else:
+            idx += 1
+
+    if not defs:
+        return body, {}
+
+    parsed_defs: dict[str, list[Node | str]] = {
+        label: _parse(_render_inline_md(content), strict=True).children
+        for label, content in defs.items()
+    }
+
+    out_lines: list[str] = []
+    pending_refs: list[str] = []
+    used_all: set[str] = set()
+    in_fence = False
+    idx = 0
+
+    while idx < len(lines):
+        line = lines[idx]
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            out_lines.append(line)
+            idx += 1
+            continue
+
+        m = None if in_fence else _FOOTNOTE_DEF_RE.match(line)
+        if m:
+            block_labels: list[str] = []
+            while idx < len(lines):
+                dm = _FOOTNOTE_DEF_RE.match(lines[idx])
+                if not dm:
+                    if not lines[idx].strip():
+                        # Peek ahead to see if next non-empty line continues the footnote definition block
+                        nxt = idx + 1
+                        while nxt < len(lines) and not lines[nxt].strip():
+                            nxt += 1
+                        if nxt < len(lines) and _FOOTNOTE_DEF_RE.match(lines[nxt]):
+                            idx = nxt
+                            continue
+                    break
+                block_labels.append(dm.group(1))
+                idx += 1
+                while idx < len(lines) and (lines[idx].startswith("    ") or lines[idx].startswith("\t")):
+                    idx += 1
+
+            if set(pending_refs) != set(block_labels) or len(pending_refs) != len(block_labels):
+                raise ConversionError(
+                    f"Footnote block mismatch: inline refs {pending_refs!r} vs definitions {block_labels!r}"
+                )
+            items_html = "".join(
+                f"<li>{_render_inline_md(defs[lbl])}</li>"
+                for lbl in pending_refs
+            )
+            out_lines.extend(["", f'<ol class="references" data-ws-refs="1">{items_html}</ol>', ""])
+            pending_refs.clear()
+            continue
+
+        if not in_fence and "[^" in line:
+            def _sub_ref(match: re.Match[str]) -> str:
+                if match.group(1) is not None:
+                    return match.group(1)
+                lbl = match.group(2)
+                if lbl not in defs:
+                    raise ConversionError(f"Undefined footnote reference [^{lbl}]")
+                if lbl in used_all:
+                    raise ConversionError(f"Repeated footnote reference [^{lbl}] requires named ref support")
+                used_all.add(lbl)
+                pending_refs.append(lbl)
+                return f'<span data-ws-ref="{escape(lbl, quote=True)}"></span>'
+
+            line = _FOOTNOTE_REF_RE.sub(_sub_ref, line)
+
+        out_lines.append(line)
+        idx += 1
+
+    if pending_refs:
+        raise ConversionError(f"Unflushed footnote references without definition block: {pending_refs!r}")
+    unused = set(defs) - used_all
+    if unused:
+        raise ConversionError(f"Unreferenced footnote definitions: {sorted(unused)!r}")
+
+    return "\n".join(out_lines) + ("\n" if body.endswith("\n") else ""), parsed_defs
+
+
+def _render_body(body: str, title) -> tuple[str, dict[str, list[Node | str]]]:
+    stripped, _ = _without_title(body, title=title)
+    expanded, footnotes = _expand_footnotes(stripped)
+    protected, substitutions = _protect_spaces(expanded)
+    return _restore_spaces(_markdown().render(protected), substitutions), footnotes
+
+
+def source_html(body: str, *, title=_AUTO_TITLE) -> str:
+    """Render the body, omitting a matching leading title. Pass None to keep all H1s."""
+    return _render_body(body, title)[0]
 
 
 def _image_target(node: Node) -> str:
     return node.attrs.get("data-source-target", node.attrs.get("src", ""))
 
 
-def collect_images(body: str, markdown_path) -> list[dict]:
+def collect_images(body: str, markdown_path, *, title=_AUTO_TITLE) -> list[dict]:
     """Return every image occurrence in document order; paths must be local files."""
     base = Path(markdown_path).resolve().parent
     result = []
-    for node in _walk(_parse(source_html(body), strict=True)):
+    for node in _walk(_parse(source_html(body, title=title), strict=True)):
         if node.tag != "img":
             continue
         target = _image_target(node)
@@ -355,14 +516,28 @@ def _attrs(node: Node, allowed=()):
         raise ConversionError(f"Unsupported attributes on <{node.tag}>: {', '.join(sorted(bad))}")
 
 
+_NONE_LIST_STYLE = re.compile(r"\s*list-style-type\s*:\s*none\s*;?\s*", re.I)
+
+
+def _list_style(node: Node) -> str:
+    """Return the only supported list style (marker suppression) or raise."""
+    value = node.attrs.get("style")
+    if value is None:
+        return ""
+    if not _NONE_LIST_STYLE.fullmatch(value):
+        raise ConversionError(f"Unsupported style on <{node.tag}>: {value!r}")
+    return ' style="list-style-type:none"'
+
+
 def _class_attr(node: Node) -> str:
     value = node.attrs.get("class", "")
     return f' class="{escape(value, quote=True)}"' if value else ""
 
 
 class _Converter:
-    def __init__(self, image_map):
+    def __init__(self, image_map, footnotes=None):
         self.image_map = image_map
+        self.footnotes = footnotes or {}
         self.images = []
 
     def image(self, node):
@@ -426,6 +601,12 @@ class _Converter:
             elif tag == "br":
                 _attrs(node)
                 result.append("<br />")
+            elif tag == "span" and "data-ws-ref" in node.attrs:
+                _attrs(node, {"data-ws-ref"})
+                lbl = node.attrs["data-ws-ref"]
+                if lbl not in self.footnotes:
+                    raise ConversionError(f"Unknown footnote marker: {lbl!r}")
+                result.append("<ref>" + self.inline(self.footnotes[lbl]) + "</ref>")
             elif tag in {"em", "strong", "b", "i", "u", "s", "sup", "sub", "small", "code"}:
                 _attrs(node)
                 if tag == "code":
@@ -504,6 +685,8 @@ class _Converter:
         # Wiki * / # syntax cannot express a non-1 start or return to the same
         # parent item after a nested list. Preserve that entire list as HTML.
         for descendant in _walk(node):
+            if descendant.tag in {"ul", "ol"} and "style" in descendant.attrs:
+                return True
             if descendant.tag == "ol" and descendant.attrs.get("start", "1") != "1":
                 return True
             if descendant.tag == "li":
@@ -516,14 +699,15 @@ class _Converter:
         return False
 
     def _html_list(self, node) -> str:
-        _attrs(node, {"start"} if node.tag == "ol" else set())
+        _attrs(node, {"start", "style"} if node.tag == "ol" else {"style"})
+        style = _list_style(node)
         start = ""
         if "start" in node.attrs:
             value = node.attrs["start"]
             if not re.fullmatch(r"-?[0-9]+", value):
                 raise ConversionError(f"Unsupported ordered list start: {value!r}")
             start = f' start="{value}"'
-        lines = [f"<{node.tag}{start}>"]
+        lines = [f"<{node.tag}{start}{style}>"]
         for item in node.children:
             if isinstance(item, str) and not item.strip():
                 continue
@@ -544,6 +728,9 @@ class _Converter:
         return "\n".join(lines)
 
     def list(self, node, prefix="") -> str:
+        if node.tag == "ol" and "data-ws-refs" in node.attrs:
+            _attrs(node, {"class", "data-ws-refs"})
+            return "<references />"
         if self._list_requires_html(node):
             return self._html_list(node)
         _attrs(node, {"start"} if node.tag == "ol" else set())
@@ -637,12 +824,12 @@ class _Converter:
         return "\n\n".join(result)
 
 
-def convert(body: str, image_map: dict[str, str | dict]) -> dict:
+def convert(body: str, image_map: dict[str, str | dict], *, title=_AUTO_TITLE) -> dict:
     """Map every image to a Commons name or {filename: PDF name, page: int}."""
-    rendered = source_html(body)
+    rendered, footnotes = _render_body(body, title)
     root = _parse(rendered, strict=True)
     expected = table_signatures(rendered)
-    converter = _Converter(image_map)
+    converter = _Converter(image_map, footnotes=footnotes)
     wikitext = converter.blocks(root.children).rstrip() + "\n"
     nodes = list(_walk(root))
     return {

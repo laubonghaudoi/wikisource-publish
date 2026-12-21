@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
+import time
 from urllib.parse import unquote, urlparse
 
 from PIL import Image
@@ -119,8 +121,14 @@ def collect_and_prepare_images(
     page_map: dict,
 ) -> list[dict]:
     """Gather referenced images, validate scan page metadata, read dimensions and resolve reuse."""
-    collected = collect_images(body, md_path)
+    collected = collect_images(body, md_path, title=title)
     scan_pages = metadata.get("image_scan_pages", {})
+    names = metadata.get("image_labels", {})
+    authors = metadata.get("image_authors", {})
+    for field in (names, authors):
+        if (not isinstance(field, dict) or set(field) - {im["target"] for im in collected}
+                or any(not isinstance(v, str) or not v.strip() for v in field.values())):
+            raise PublicationError("圖片短題或責任者同正文圖片唔相符。")
     if (
         not isinstance(scan_pages, dict)
         or set(scan_pages) - {im["target"] for im in collected}
@@ -142,7 +150,8 @@ def collect_and_prepare_images(
         record = {**item, **file_record(path)}
         with Image.open(path) as img:
             record.update(width=img.width, height=img.height)
-        name = filename(title + " - " + path.stem + " - " + record["sha1"][:10]) + path.suffix.lower()
+        label = names.get(item["target"], path.stem)
+        name = filename(title + " - " + label + " - " + record["sha1"][:10]) + path.suffix.lower()
         page_match = re.search(r"(?:scan|page|portrait|full|p)[-_]?(\d{1,4})", path.stem, re.I)
         record.update(
             requested_filename=name,
@@ -207,4 +216,7 @@ def ensure_remote_asset(commons, record: dict, requested: str, desc: str, job: d
         raise PublicationError("Uploaded image dimensions differ from the local source.")
     record.update(commons_filename=info["name"], remote=info, status=result["status"])
     save_job(work, job)
+    pace = float(os.environ.get("WS_UPLOAD_PACE_SECONDS", "0") or 0)
+    if pace > 0 and result.get("status") == "uploaded":
+        time.sleep(pace)
     return info

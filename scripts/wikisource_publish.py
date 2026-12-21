@@ -77,6 +77,10 @@ def _hooks() -> RuntimeHooks:
     return RuntimeHooks(clients_fn=clients, emit_fn=emit, verify_fn=verify)
 
 
+def audit(args):
+    return _workflow.audit(args, hooks=_hooks())
+
+
 def prepare(args):
     """Delegate prepare workflow through the module compatibility hooks."""
     return _workflow.prepare(args, hooks=_hooks())
@@ -98,6 +102,32 @@ def main() -> int:
     subs = parser.add_subparsers(dest="command", required=True)
 
     prep = subs.add_parser("prepare", help="Read-only remote checks; create a local publication package.")
+    check = subs.add_parser("audit", help="Compare all PDF pages, the original transcript and the proposed edition.")
+    check.add_argument("--markdown", required=True)
+    check.add_argument("--pdf", required=True)
+    check.add_argument("--metadata")
+    check.add_argument("--title")
+    check.add_argument("--workdir", required=True)
+    check.set_defaults(func=audit)
+    for cmd in (check, prep):
+        cmd.add_argument("--equivalent-pdf", help="Local copy of an existing Commons PDF containing identical scans.")
+    from publisher.transclusion import extend
+    tail = subs.add_parser("reconnect", help="Preview the missing suffix of an existing ProofreadPage edition.")
+    tail.add_argument("--title", required=True)
+    tail.add_argument("--base-revision", type=int, required=True)
+    tail.add_argument("--markdown", required=True)
+    tail.add_argument("--pdf", required=True)
+    tail.add_argument("--workdir", required=True)
+    tail.add_argument("--summary", default="據原書接回未接入主頁嘅書末轉錄及原圖")
+    tail.add_argument("--credentials", default=CREDENTIALS)
+    tail.add_argument("--update-existing", action="store_true")
+    tail.set_defaults(func=extend)
+    for cmd in (check, prep, tail):
+        cmd.add_argument("--review", help="Local reviewed PDF page inventory (required for all books).")
+        cmd.add_argument("--library", help="Trusted liksi-manhin checkout containing 工具/共用.py.")
+        cmd.add_argument("--record", help="Resolve the primary transcript from this accession.")
+        cmd.add_argument("--source-markdown", help="Complete original transcript, before any split.")
+        cmd.add_argument("--source-pdf", help="Local original for a Commons PDF (same SHA-1).")
     prep.add_argument("--markdown", required=True)
     prep.add_argument("--pdf", required=True)
     prep.add_argument("--metadata", help="Agent-prepared JSON of verified metadata and license templates.")

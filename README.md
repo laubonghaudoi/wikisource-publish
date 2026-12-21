@@ -54,3 +54,13 @@ python3 -m unittest discover -s tests -v
 ```
 
 See [SKILL.md](SKILL.md) and [references/metadata-and-api.md](references/metadata-and-api.md) for the full publication workflow, metadata schema, and browser QA checklist.
+
+## Whole-PDF checks
+
+Install Poppler (`pdfinfo`). Before publishing, compare every original scan with
+the independent, complete transcript, including prefatory material, advertising,
+other languages, plates and colophons. Run `audit`, then `prepare` with the same
+`--review` inventory. See [the inventory format](references/metadata-and-api.md#全冊核對記錄).
+A per-page inventory is evidence of actual collation, not a substitute for it.
+Old packages must be prepared again. For split works, prepare all parts from one
+ordered manifest and publish the root last. No partial-edition override exists.

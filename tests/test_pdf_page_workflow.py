@@ -17,11 +17,12 @@ workflow = fixture.workflow
 
 class PdfPageWorkflowTests(unittest.TestCase):
     # Reuse fixture methods without inheriting and rerunning its test methods.
+    page_count = 20
     setUp = fixture.PublishWorkflowTests.setUp
     make_job = fixture.PublishWorkflowTests.make_job
 
     def pdf_job(self, page=15, repeats=1):
-        job = self.make_job(image=True)
+        job = self.make_job(image=True, image_page=page)
         job['images'][0].update(source_kind='pdf_page', pdf_page=page,
                                 source_pdf_sha1=job['pdf']['sha1'],
                                 commons_filename=job['pdf']['filename'], status='reused_pdf_page')
@@ -29,6 +30,7 @@ class PdfPageWorkflowTests(unittest.TestCase):
             with self.md.open('a', encoding='utf-8') as stream:
                 stream.write('\n\n![再次引用](scan-001.png)\n' * (repeats - 1))
             job['markdown'] = workflow.file_record(self.md)
+        fixture.bind_coverage(self, job, image_page=page)
         workflow.render_job(job, self.work)
         return job
 
@@ -138,6 +140,27 @@ class PdfPageWorkflowTests(unittest.TestCase):
         self.assertFalse(report['all_images_ok'])
         commons.upload.assert_not_called()
         wiki.edit.assert_not_called()
+
+    def test_missing_supplement_without_standalone_images_fails(self):
+        job = self.make_job()
+        args = argparse.Namespace(**fixture.reviewed_sources(self.md, self.pdf, count=self.page_count))
+        path = Path(args.review)
+        proof = json.loads(path.read_text())
+        proof["pages"]["15"]["facsimile"] = True
+        path.write_text(json.dumps(proof))
+        job["coverage"] = fixture.prepare_coverage(
+            args, job["pdf"], self.md, job["title"], job["metadata"], self.work)
+        workflow.render_job(job, self.work)
+        self.assertFalse(job["images"])
+        content = (self.work / "publication.wikitext").read_text()
+        self.assertIn("|page=15|", content)
+        commons, wiki = self.clients(job, content=content, pages=(1,))
+        with patch.object(workflow, "clients", return_value=(commons, wiki)), patch.object(workflow, "emit"):
+            with self.assertRaises(workflow.PublicationError):
+                workflow.verify(argparse.Namespace(workdir=str(self.work)))
+        report = json.loads((self.work / "verification.json").read_text())
+        self.assertFalse(report["all_images_ok"])
+        self.assertFalse(report["whole_book_api"])
 
     def test_verify_rejects_saved_page_map_tamper_before_api_access(self):
         for changed in ({'pdf_page': 16}, {'source_pdf_sha1': '0' * 40}):

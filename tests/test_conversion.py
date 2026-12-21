@@ -33,6 +33,75 @@ class ConversionTests(unittest.TestCase):
         self.assertIn("= 正文原題 =", m.convert(body, {})["wikitext"])
         self.assertEqual(m.canonical_text(m.source_html(body)), "正文原題原文。")
 
+    def test_only_a_matching_book_title_is_omitted(self):
+        body = "<!-- scan 1 -->\n# 序\n\n序文<!-- scan 2 -->正文。\n\n# 書名\n\n# 卷中另題\n"
+        expected = "= 序 =\n\n序文正文。\n\n= 書名 =\n\n= 卷中另題 =\n"
+        for title in ("書名", None):
+            with self.subTest(title=title):
+                self.assertEqual(m.convert(body, {}, title=title)["wikitext"], expected)
+                self.assertIn("<h1>序</h1>", m.source_html(body, title=title))
+        titled = "<!-- scan 1 -->\n# 書名\n\n# 序\n\n序文。\n"
+        self.assertEqual(m.convert(titled, {}, title="書名")["wikitext"], "= 序 =\n\n序文。\n")
+        self.assertEqual(m.canonical_text(m.source_html(titled, title="書名")), "序序文。")
+        self.assertIn("= 書名 =", m.convert(titled, {}, title=None)["wikitext"])
+
+    def test_scan_marks_survive_loading_but_do_not_split_printed_text(self):
+        body = ("<!-- scan 1 --><!-- scan 2 -->\n# 書名\n\n## 序\n\n"
+                "甲　<!-- scan 3 -->　乙  \n丙<!-- scan unknown -->丁。\n\n"
+                "<!-- scan 5 -->\n\n## 凡例\n")
+        plain = "# 書名\n\n## 序\n\n甲　　乙  \n丙丁。\n\n\n## 凡例\n"
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / "book.md"
+            p.write_text("---\nsource_scan_pages: 5\n---\n" + body, encoding="utf-8")
+            meta, loaded = m.load_markdown(p)
+        self.assertEqual(meta["title"], "書名")
+        self.assertEqual(loaded, body)
+        self.assertEqual(m.SCAN_MARKER_RE.findall(body), ["1", "2", "3", "unknown", "5"])
+        self.assertEqual(m.strip_scan_markers(body), plain)
+        self.assertEqual(m.strip_scan_markers(body.replace("\n", "\r\n")), plain.replace("\n", "\r\n"))
+        self.assertEqual(m.source_html(body, title="書名"), m.source_html(plain, title="書名"))
+        self.assertEqual(m.convert(body, {}, title="書名"), m.convert(plain, {}, title="書名"))
+
+    def test_marker_stripping_keeps_images_including_repeats_and_non_title_h1(self):
+        body = ("<!-- scan 1 -->\n# 序 ![題圖](a.png)\n\n"
+                "<!-- scan 2 --><!-- scan 3 -->\n"
+                '<img src="b.png" alt="原圖" width="440" />\n\n'
+                "![再錄](a.png)<!-- scan 4 -->\n")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for filename in ("a.png", "b.png"):
+                (root / filename).write_bytes(b"fixture")
+            images = m.collect_images(body, root / "book.md", title="書名")
+        result = m.convert(body, {"a.png": "A.png", "b.png": "B.png"}, title="書名")
+        for order in (images, result["images"]):
+            self.assertEqual([item["target"] for item in order], ["a.png", "b.png", "a.png"])
+            self.assertEqual([item["alt"] for item in order], ["題圖", "原圖", "再錄"])
+        self.assertIn("|440px|", result["wikitext"])
+
+    def test_scan_boundaries_inside_footnotes_and_tables(self):
+        body = ("<!-- scan 1 -->\n甲[^1]乙。\n\n[^1]: 註<!-- scan 2 -->文。\n\n"
+                "|甲|乙|\n|---|---|\n|上<!-- scan 3 -->下|中|\n"
+                "<!-- scan 4 -->\n|前|後|\n\n"
+                '<table><tr><td rowspan="2">甲<!-- scan 5 -->乙</td><td>一</td></tr>\n'
+                "<!-- scan 6 -->\n<tr><td>二</td></tr></table>\n")
+        result = m.convert(body, {}, title=None)
+        self.assertIn("甲<ref>註文。</ref>乙。", result["wikitext"])
+        self.assertEqual(result["wikitext"].count("<references />"), 1)
+        self.assertEqual(result["statistics"]["tables"], 2)
+        first, second = result["expected_tables"]
+        self.assertEqual(first["rows"][1][0]["text"], "上下")
+        self.assertEqual(first["rows"][2][1]["text"], "後")
+        self.assertEqual(second["rows"][0][0]["text"], "甲乙")
+        self.assertEqual(second["rows"][0][0]["rowspan"], 2)
+        self.assertEqual(m.table_signatures(m.source_html(body, title=None)), result["expected_tables"])
+
+    def test_malformed_or_literal_scan_markers_are_not_silently_discarded(self):
+        self.assertEqual(m.strip_scan_markers("甲<!-- 校記 -->乙"), "甲<!-- 校記 -->乙")
+        for body in ("<!-- scan 0 -->", "<!-- scan 01 -->", "<!-- scan 9", "<!-- scan 序 -->",
+                     "`<!-- scan 2 -->`", "```html\n<!-- scan 1 -->\n```"):
+            with self.subTest(body=body), self.assertRaises(m.ConversionError):
+                m.convert(body, {}, title="書名")
+
     def test_inline_whitespace_and_ideographic_spaces(self):
         result = m.convert('<div><em>甲</em> <em>乙</em></div>\n\n　原刊空格。　\n\n`a  b`\n\n`　碼 `\n', {})
         self.assertIn("<em>甲</em> <em>乙</em>", result["wikitext"])
@@ -195,6 +264,18 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(block_structure(source), block_structure(rendered))
         self.assertEqual(m.canonical_text(m.source_html(body)), m.canonical_text(wiki))
         self.assertIn("<p>但有左列情事者：</p>", wiki)
+
+    def test_markerless_html_list_keeps_style_and_text(self):
+        body = ('<ol style="list-style-type: none;">\n<li>一、甲</li>\n<li><p>二、乙</p>\n'
+                '<ol style="list-style-type: none;">\n<li>（甲）丙</li>\n</ol>\n</li>\n</ol>\n')
+        wiki = m.convert(body, {})["wikitext"]
+        self.assertEqual(wiki.count('style="list-style-type:none"'), 2)
+        self.assertEqual(m.canonical_text(m.source_html(body)), m.canonical_text(wiki))
+        self.assertEqual(m.list_signatures(m.source_html(body)), m.list_signatures(wiki))
+
+    def test_other_list_styles_are_rejected(self):
+        with self.assertRaises(m.ConversionError):
+            m.convert('<ol style="color: red">\n<li>甲</li>\n</ol>\n', {})
 
     def test_simple_lists_keep_native_output(self):
         body = "- 甲\n  - 乙\n- 丙\n\n1. 丁\n2. 戊\n"

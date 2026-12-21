@@ -11,6 +11,8 @@ import unittest
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_publish_workflow import fixture_pdf, reviewed_sources  # noqa: E402
 from mediawiki_client import AmbiguousWriteError  # noqa: E402
 from publisher import (  # noqa: E402
     PublicationError,
@@ -35,7 +37,7 @@ class PublisherModulesTests(unittest.TestCase):
         self.md = self.root / "book.md"
         self.md.write_text("# 廣東扣械潮\n\n## 序\n\n正文。\n", encoding="utf-8")
         self.pdf = self.root / "book.pdf"
-        self.pdf.write_bytes(b"%PDF-1.4\nfixture\n%%EOF\n")
+        fixture_pdf(self.pdf)
 
     def test_collection_header_with_override_collector_and_author_fallback(self):
         meta = {
@@ -125,6 +127,7 @@ class PublisherModulesTests(unittest.TestCase):
             "title": None,
             "workdir": str(work),
             "offline_validation": True,
+            **reviewed_sources(self.md, self.pdf),
         })()
         prep = direct_prepare(
             args,
@@ -169,6 +172,45 @@ class PublisherModulesTests(unittest.TestCase):
         self.assertIn("prepare", res.stdout)
         self.assertIn("publish", res.stdout)
         self.assertIn("verify", res.stdout)
+
+    def test_override_author_subpages_heading_and_footnotes(self):
+        from md_wikitext import ConversionError, canonical_text, convert, list_signatures, source_html
+        from publisher.metadata import make_subpage_toc
+
+        job = {
+            "title": "測試專著",
+            "metadata": {
+                "override_author": "華崗",
+                "year": 1949,
+                "license_wikisource": "{{Not-PD-US-old|1972|1949}}",
+                "license_commons": "{{PD-China-1996}}",
+                "subpages_heading": "分卷導覽",
+                "subpages": [{"page": "/卷一", "label": "卷一", "summary": "首卷"}],
+            },
+            "pdf": {"filename": "測試專著.pdf"},
+        }
+        hdr = make_header(job)
+        self.assertIn(" | override_author = 華崗\n", hdr)
+        self.assertNotIn(" | author = ", hdr)
+        toc = make_subpage_toc(job)
+        self.assertTrue(toc.startswith("== 分卷導覽 ==\n"))
+
+        md_body = "# 測試專著\n\n正文甲[^1-2]與正文乙[^1-1]。\n\n[^1-1]: 註一內容。\n[^1-2]: 註二內容。\n"
+        conv = convert(md_body, {})
+        self.assertIn("正文甲<ref>註二內容。</ref>與正文乙<ref>註一內容。</ref>。", conv["wikitext"])
+        self.assertIn("<references />", conv["wikitext"])
+        sh = source_html(md_body)
+        mw_mock = (
+            '<p>正文甲<sup class="reference"><a href="#cite_note-1">[1]</a></sup>'
+            '與正文乙<sup class="reference"><a href="#cite_note-2">[2]</a></sup>。</p>'
+            '<ol class="references"><li><span class="mw-cite-backlink">↑</span> 註二內容。</li>'
+            '<li><span class="mw-cite-backlink">↑</span> 註一內容。</li></ol>'
+        )
+        self.assertEqual(canonical_text(sh), canonical_text(mw_mock))
+        self.assertEqual(list_signatures(sh), list_signatures(mw_mock))
+
+        with self.assertRaises(ConversionError):
+            convert("# 測試\n\n已定義[^1-1]與未定義[^9-9]。\n\n[^1-1]: 註一。\n", {})
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
 interface:
   display_name: "維基文庫發佈"
-  short_description: "將已校對 Markdown、原文 PDF、圖片及表格按最佳頁構發佈到中文維基文庫"
-  default_prompt: "使用 $wikisource-publish，將呢個 Markdown 同原文 PDF 連同全部圖片及表格，按最佳頁面架構發佈到中文維基文庫。"
+  short_description: "按 PDF 逐頁核對文字、圖片同表格，整冊發佈到中文維基文庫"
+  default_prompt: "使用 $wikisource-publish，按原 PDF 核對全本校對稿，完整發佈所有可辨文字、圖版同表格，唔可以選刊。"

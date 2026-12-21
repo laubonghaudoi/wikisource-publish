@@ -1,6 +1,6 @@
 ---
 name: wikisource-publish
-description: 將已校對 Markdown 同原文 PDF 連同全部圖片及表格發佈到中文維基文庫。按篇幅與結構選擇單頁全文或實質根頁＋語義子頁，兼顧 SEO、GEO 與維基文庫體例；唔負責重新 OCR 或改寫正文。
+description: 按原 PDF 逐頁核對完整校對稿，將全冊文字、圖片同表格發佈到中文維基文庫，拒絕選刊同漏頁。按篇幅與結構選擇單頁全文或實質根頁＋語義子頁，兼顧 SEO、GEO 與維基文庫體例；唔負責重新 OCR 或改寫正文。
 ---
 
 # 維基文庫發佈
@@ -8,6 +8,16 @@ description: 將已校對 Markdown 同原文 PDF 連同全部圖片及表格發�
 用戶提供一個 Markdown 同一個 PDF（本地檔案或 Commons 連結），將已校對文獻完整發佈到中文維基文庫。嚴禁自動轉成 `Index:`／`Page:` 逐掃描頁模式；原始 Markdown、PDF 同圖片不改動。
 
 明確要求「發佈／上載」即授權該書必要嘅文字、PDF、圖片操作；資料齊備就完成，唔每一步再問確認。只叫預覽、轉格式或研究時，不作遠端寫入。遇到已有同名頁，先比對；更新已有頁面須在用戶授權範圍內。唔以正式頁面作隨意測試。
+
+## 全冊收錄（先核對，後發佈）
+
+**每個 PDF 以原件全部實體頁為範圍。唔可以選刊、節錄，亦唔可以改名、拆篇、另造短 PDF 或者臨時 Markdown 縮窄範圍。** 唔好因推測版權疑慮抽走原文。按實據填寫適用模板，遇到確實無法全刊嘅情況保留完整稿、交代原因，唔刊殘稿。唔好用舊 job、直接呼叫 edit 或另外寫上載腳本繞過檢查。
+
+1. 先鎖定用戶原件同獨立全本校對稿。文獻庫用 `--library` 同 `--record` 由 `record_dir()` 定位主稿。原件未下載先取原件，Commons 重用同樣要用已比對嘅 PDF。未校完、仍係選錄或者頁界未定，先對圖補校，唔估頁數。原 PDF 本身殘缺就照錄全部現存內容，喺頁首如實標明原缺範圍，唔拼入異版。
+2. 逐張對照 PDF 同底稿。封面、封底、題字、題名、遺像、序跋、凡例、目錄、正文、外文、附錄、廣告、刊記、勘誤、圖表同註腳全部收錄。可辨文字一律照原文轉錄，包括倒裝外文、廣告及圖表入面嘅字。原圖照附，唔可以淨貼圖代替可辨文字。確實辨唔清先標缺字、附相應原圖。純空白、館章、掃描商字樣同後加借書袋等另記，唔混入正文。毋須重新轉錄重複書眉同頁碼。
+3. 代理按[全冊核對記錄格式](references/metadata-and-api.md#全冊核對記錄)寫 `review.json`。記錄每張實頁嘅核對依據，唔可以淨係按字數、頁標、自動分類或生成稿填寫。可沿用有原件、正文雜湊同核校範圍可追溯嘅逐頁實據，改過嘅地方另核。冇頁標嘅舊稿要先按圖補標。用 `audit` 比對後先 `prepare`。同一次分頁發佈共用一份完整稿及清單，全部頁預演通過先刊子頁，最後刊根頁。
+4. 補刊先核對指定修訂同現版，按同一底本補漏，保留其他人嘅正確修訂。已有獨立文章、異版或逐頁轉錄要逐件核實，唔好將另一版本當成本版全文。新工作必須經全冊核對，舊工作檔只供查閱。
+5. 最後比對**實際網上全文**同獨立底稿，逐一查齊分頁、原圖及圖表並做瀏覽器驗收。錄低前後修訂、原缺頁、疑字同各項證據。淨係 API 通過、PDF 連結存在、目錄齊、頁標齊、單篇相符，都唔可以標為整冊完成。
 
 ## 頁面架構決策（SEO ＋ GEO ＋ 維基文庫實務）
 
@@ -34,6 +44,8 @@ python3 <skill>/scripts/configure_credentials.py
 
 專用 Bot Password 最少需要 `basic`、`createeditmovepage`、`uploadfile`；不需要覆蓋檔案或 highvolume 權限。不要索取主帳戶密碼。設定期間繼續完成本地準備與唯讀驗證。
 
+**站外身份隔離與外發私隱攔截（強制）**：嚴禁喺任何維基媒體頁面（條目正文、討論頁、版本資訊欄、檔案說明或編輯摘要）寫入本機作業系統用戶名、本機路徑（`/home/...`、`/Users/...`）、GitHub／Hugging Face 帳號名或任何站外倉庫／Issue 連結；維基站內署名只准使用已登入嘅維基帳號名本身（或 `~~~~`）。工具喺 `prepare`、`publish` 及 `MediaWikiClient.edit`/`upload` 均內建硬性攔截（`scripts/privacy_guard.py`），除自動比對本機系統用戶名及本機路徑外，亦會讀取本機私密黑名單 `~/.config/wikisource-publish/privacy-blocklist.txt`（建議 `0600`，唔入 git，每行一個禁用字串），任何命中均於認證及傳送前直接中止。
+
 ## 準備書目及來源
 
 1. 讀 Markdown metadata、標題、圖片引用及原 PDF，查目標頁現況。自動沿相對路徑收集圖片，唔要求用戶逐張提供。
@@ -42,14 +54,20 @@ python3 <skill>/scripts/configure_credentials.py
 4. 工作目錄用 Markdown 所在目錄下 `.ocr_work/wikisource-publish/<書名>/`（分頁時以該分頁命名免撞車），保存 wikitext、來源證據、原頁備份、媒體映射及版本號，不把憑證放入去。
 
 ```bash
+python3 <skill>/scripts/wikisource_publish.py audit \
+  --markdown /absolute/book.md --pdf /absolute/book.pdf \
+  --review /absolute/work/review.json --metadata /absolute/work/metadata.json --workdir /absolute/work
 python3 <skill>/scripts/wikisource_publish.py prepare \
+  --review /absolute/work/review.json \
   --markdown /absolute/book.md --pdf /absolute/book.pdf \
   --metadata /absolute/work/metadata.json --workdir /absolute/work
 ```
 
-`prepare` 只作遠端讀取及本地寫入。工具輸出 `publication.wikitext`、`conversion-validation.json`（含 `duplicate_h2_headings` 檢查）同 `preparation.json`（含 `layout_mode`、`wikitext_bytes`、`layout_advisories`）。先檢查結果及生成內容，再決定是否按建議拆頁或理順標題層級。
+`prepare` 只作遠端讀取及本地寫入。工具輸出 `publication.wikitext`、`conversion-validation.json`（含 `duplicate_h2_headings` 檢查）同 `preparation.json`（含 `layout_mode`、`wikitext_bytes`、`layout_advisories`）。另輸出 `coverage.json` 同 `coverage.md`。先檢查結果及生成內容，再決定是否按建議拆頁或理順標題層級。
 
 如果圖片係已存在 Commons PDF 嘅完整頁面 render，代理逐張直接對原 PDF 視覺確認無裁切、旋轉或其他改動後，可以生成頁號映射，向 `prepare` 加 `--pdf-page-map /absolute/work/pdf-page-map.json`，直接引用原 PDF 指定頁。唔要求用戶另交映射。JSON 格式、來源證據及驗證方式見 [PDF 整頁重用](references/metadata-and-api.md#pdf-整頁重用)。
+
+兩份 PDF 嘅雜湊唔同，先分開核實。只有逐張書影完全相同、只係封裝、純白頁位置或者無正文封底排喺封面後面有別，先用[同圖異檔核對](references/metadata-and-api.md#同圖異檔核對)。已經用逐頁轉錄嘅舊書，如果主頁漏接書末，照[接回書末轉錄](references/metadata-and-api.md#接回書末轉錄)用 `reconnect` 預演。保留原有逐頁校對等級同修訂。
 
 ## 圖片、文字及表格
 
@@ -57,7 +75,7 @@ python3 <skill>/scripts/wikisource_publish.py prepare \
 - 圖片 title 保留為工具提示；HTML img 嘅正整數 width 保留為顯示闊度，唔改原檔像素。其他未支援嘅屬性會明確報錯，唔靜靜忽略。
 - 保留正文每個字、原有標點、異體字、段落、列表及疑字中括號；不重新 OCR、潤色或現代化。YAML 書目移入 header，書名 H1 由頁題承擔。
 - Markdown 表格及 HTML table 都轉原生 wikitable。結構解析保留 th/td、rowspan、colspan、空白格、格內換行及文字；不能解析嘅結構明確失敗，不攤平或吞字。
-- 工具透過中文維基文庫 `action=parse` 比對來源與輸出文字，以及每張表嘅格內容及合併關係。異體字轉換必須停用。完整頁面預覽另檢查模板及圖片。
+- 工具透過中文維基文庫 `action=parse` 比對來源與輸出文字，以及每張表嘅格內容及合併關係。解析校驗時會暫時停用繁簡／異體字轉換，但依 `[[Wikisource:繁简处理]]`，**正式發佈頁面唔寫入 `__NOCONTENTCONVERT__`**，以免妨礙讀者切換簡體、繁體或「不轉換」。完整頁面預覽另檢查模板及圖片。
 - 維基文庫單頁容量由站點即時設定（`maxarticlesize`）判斷；超限時保留完整稿並說明，唔偷偷截斷；長書應事前按「實質根頁＋語義子頁」分別 prepare 與發佈。
 
 ## 發佈及完成
@@ -81,6 +99,13 @@ python3 <skill>/scripts/wikisource_publish.py verify --workdir /absolute/work
 再次輸入相同稿件時，重用媒體並核對現頁；同內容不新增無意義修訂。若其他編輯者已修改頁面，先讀差異處理，唔強行覆蓋。
 
 重跑先核對 Markdown、PDF、圖片、PDF 頁號映射及生成檔雜湊；本地資料改動後必須重新 prepare。文章未變時只作唯讀驗證，不重新登入或提交。MediaWiki 會移除文末換行，核驗只容許呢項差異，唔正規化正文空白或字形。
+
+## 討論頁與 AI 輔助聲明規範
+
+- **留言必須簽名**：喺討論頁（`Talk:`、`User talk:` 等）發表說明或回覆時，末尾必須加上 `~~~~`（僅 `{{Textinfo}}` 模板本身無需簽名）。
+- **嚴禁覆蓋或刪除他人留言**：討論頁係多人共用記錄，新增說明一律使用 `append_talk_section`（`section=new`）接喺頁末，或於原留言下方以 `:` 縮排回覆；即使舊問題已解決，亦嚴禁改寫或移除其他人原有留言與簽名。
+- **嚴禁擅自將非空討論頁改作重定向**：日後合併既有頁面時，若舊子頁嘅討論頁已含他人留言、版本資訊或簽名，不得直接整頁覆寫為 `#REDIRECT`，應先喺 `Wikisource:寫字間` 或相關討論頁提出討論。`MediaWikiClient.edit()` 內建討論頁保護（`TalkPageGuardError`），自動攔截覆蓋既有內容、將非空討論頁改為重定向及漏簽名。
+- **AI 輔助編輯聲明口徑**：如需公開說明使用生成式 AI 輔助整理與校勘，只需簡明標示所用通用模型名稱（例如 Gemini Neon 或 Claude Opus 5.5）即可，無需細列內部 OCR 引擎名稱或本機腳本流水線細節，且嚴禁提及任何站外帳號、本機路徑或倉庫連結。
 
 ## 技能維護驗證
 

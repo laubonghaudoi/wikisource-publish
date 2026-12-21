@@ -34,6 +34,7 @@ python3 wikisource-publish/scripts/configure_credentials.py
 ```text
 scripts/
 ├── wikisource_publish.py       # Thin CLI & backwards-compatible facade (prepare / publish / verify)
+├── wikisource_pages.py         # Move a published book to Index:/Page: + <pages> (prepare / publish / verify)
 ├── configure_credentials.py    # Interactive 0600 Wikimedia BotPassword setup
 ├── md_wikitext.py              # Lossless Markdown/HTML DOM -> Wikisource wikitext & table signatures
 ├── mediawiki_client.py         # Safe MediaWiki Action API client (CSRF, conflict guards, chunked upload)
@@ -42,6 +43,9 @@ scripts/
     ├── metadata.py             # Page/subpage validation, {{header}} / {{Collection header}}, TOC & descriptions
     ├── media.py                # Commons PDF lookup, reviewed PDF-page-map & verified image uploads
     ├── validation.py           # Server action=parse parity checks, PDF embed order & layout advisories
+    ├── page_split.py           # Cut one converted book at its scan markers, with ProofreadPage boundary markup
+    ├── page_site.py            # Index:, Page: and rebuilt main-page text; write-free <pages> simulation
+    ├── pages_workflow.py       # Prepare / staged publish / verify for page-by-page editions
     └── workflow.py             # Decoupled prepare / publish / verify pipelines with RuntimeHooks DI
 ```
 

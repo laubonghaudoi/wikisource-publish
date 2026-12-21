@@ -493,6 +493,8 @@ class MediaWikiClient:
         create_only=False,
         *,
         allow_talk_rewrite=False,
+        bot=False,
+        start_timestamp=None,
     ):
         """Full-page edit guarded by revision, existence, privacy and talk-page rules, never blind retry.
 
@@ -527,6 +529,10 @@ class MediaWikiClient:
         )
         params = {"action": "edit", "title": before["title"], "text": text, "summary": summary,
                   "watchlist": "nochange", **self._write_params()}
+        if bot:
+            params["bot"] = True
+        if start_timestamp is not None:
+            params["starttimestamp"] = start_timestamp
         if create_only:
             params["createonly"] = True
         else:

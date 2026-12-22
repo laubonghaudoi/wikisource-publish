@@ -18,7 +18,7 @@ def parser() -> argparse.ArgumentParser:
     make.add_argument("--library", required=True)
     make.add_argument("--record", required=True)
     make.add_argument("--mapping", required=True)
-    make.add_argument("--decisions", help="JSON of reviewed choices: 書影、主頁附圖、空白、頁首、頁碼表、已核.")
+    make.add_argument("--decisions", help="JSON of reviewed choices: 書影、加圖、主頁附圖、空白、頁首、頁碼表、已核.")
     make.add_argument("--previous-text", help="The Markdown that was published, when the library copy has been corrected since.")
     make.add_argument("--account", help="Wiki account that will publish; defaults to the one logged in now.")
     make.add_argument("--watch", action="append", help="Another user whose talk page also stops the run, e.g. the bot's owner.")

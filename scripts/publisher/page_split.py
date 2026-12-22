@@ -205,15 +205,22 @@ def reorder(body: str, order: list[int], joins: dict[str, str]) -> str:
     if [m[1] for m in marks] != [str(n) for n in range(1, len(marks) + 1)] or sorted(order) != list(range(1, len(marks) + 1)):
         raise PageSplitError("閱讀次序同頁標唔相符。")
     text = {int(m[1]): body[m.end() : marks[i + 1].start() if i + 1 < len(marks) else len(body)] for i, m in enumerate(marks)}
-    out = ""
+    out, last = "", None
+    if set(joins) - {str(n) for n in order}:
+        raise PageSplitError("接頁資料有唔存在嘅張次。")
     for n in order:
         chunk = text[n]
         if str(n) in joins:
+            if last is None or n == last + 1:
+                raise PageSplitError(f"第 {n} 張冇換次序，唔應該有接頁資料。")
             if joins[str(n)] not in ("", " ") or not chunk.strip():
                 raise PageSplitError(f"第 {n} 張嘅接頁資料有誤。")
-            out = out.rstrip() + f"<!-- scan {n} -->" + joins[str(n)] + chunk.lstrip()
-        else:
-            out = out.rstrip() + f"\n\n<!-- scan {n} -->\n\n" + chunk.lstrip("\n")
+            chunk = joins[str(n)] + chunk.lstrip()
+            out = out.rstrip()
+        elif last is not None and n != last + 1 and chunk.strip() and not chunk.startswith("\n"):
+            raise PageSplitError(f"第 {n} 張換咗次序，但未講明點樣接上一張。")
+        out += f"<!-- scan {n} -->" + chunk
+        last = n
     return out
 
 
@@ -367,6 +374,8 @@ def partition(result: dict, parts: list[dict]) -> list[str]:
             for m in re.finditer(r"\n{2,}", text):
                 rest = _visible(text[m.end():])[: len(opening)]
                 if rest == opening or (len(rest) >= 4 and opening.startswith(rest)):
+                    if spots and not _visible(text[spots[-1] : m.end()]):
+                        spots.pop()
                     spots.append(m.end())
             if not opening or len(spots) != 1:
                 raise PageSplitError(f"第 {part['scan']} 張搵唔到「{part['name']}」由邊度開始。")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from typing import NamedTuple
 
 from publisher.models import PublicationError
 
@@ -12,7 +13,7 @@ ROBOT = "{{robot made}}"
 _CROP_RE = re.compile(r"\{\{CSS image crop\n(?:\|[^\n]*\n)+\}\}")
 _WRAP_RE = re.compile(r'<div style="max-width:100%; overflow-x:auto;">\n?|\n?</div>')
 _ROBOT_RE = re.compile(r"\{\{\s*robot made\s*\}\}", re.I)
-_FILE_RE = re.compile(r"\[\[(?:File|檔案|文件|Image):(?:[^\[\]]|\[\[[^\[\]]*\]\])*\]\]", re.I)
+_FILE_RE = re.compile(r"\[\[(?:File|檔案|文件|Image):(?:[^\[\]]|\[\[[^\[\]]*\]\]|\[(?!\[)|\](?!\]))*\]\]", re.I)
 _PAGE_RE = re.compile(r'\A<noinclude><pagequality level="([0-4])" user="([^"]*)" />(.*?)</noinclude>(.*)<noinclude>(.*?)</noinclude>\s*\Z', re.S)
 
 
@@ -148,23 +149,46 @@ def strip_images(text: str) -> str:
     return _CROP_RE.sub("", _FILE_RE.sub("", text))
 
 
-def placed_images(text: str, title: str = "") -> list[tuple[str, int | None, str, str]]:
-    """Images with the last few characters of book text before each, so that a moved image shows up."""
-    out, rows = [], images(text)
-    spots = sorted([m.start() for m in _FILE_RE.finditer(text)] + [m.start() for m in _CROP_RE.finditer(text)])
-    for row, at in zip(rows, spots):
-        before, name = re.sub(r"\s+", "", "".join(layout(text[:at]))), re.sub(r"\s+", "", title)
-        out.append((*row, (before[len(name):] if name and before.startswith(name) else before)[-12:]))
+class Picture(NamedTuple):
+    """One image in reading order. ``box`` is set only for a crop and names exactly what it shows."""
+
+    file: str
+    page: int | None
+    caption: str
+    context: str = ""
+    box: tuple | None = None
+
+
+def pictures(text: str, title: str = "", group: bool = True) -> list[Picture]:
+    """Images with the last few characters of book text before each, so that a moved image shows up.
+
+    With ``group`` neighbouring crops of one scan count as the one facsimile they replace. Only our own
+    text may be read that way; on a live page each crop counts by itself.
+    """
+    found = [(m.start(), m.end(), *image_key(m[0]), _caption(m[0]), None) for m in _FILE_RE.finditer(text)]
+    for m in _CROP_RE.finditer(text):
+        field = dict(re.findall(r"(?m)^\|\s*(\w+)\s*=\s*(.*?)\s*$", m[0]))
+        found.append((m.start(), m.end(), field["Image"], int(field["Page"]) if field.get("Page") else None, field.get("Alt", ""),
+                      tuple(field.get(k, "") for k in ("bSize", "cWidth", "cHeight", "oTop", "oLeft"))))
+    out, end, name = [], None, re.sub(r"\s+", "", title)
+    for start, stop, file, page, caption, box in sorted(found, key=lambda x: x[0]):
+        near = end is not None and box and not _WRAP_RE.sub("", text[end:start]).strip()
+        end = stop if box else None
+        if group and near and out and (file, page, caption) == out[-1][:3]:
+            continue
+        before = re.sub(r"[\s\x02]+", "", "".join(layout(text[:start])))
+        out.append(Picture(file, page, caption, (before[len(name):] if name and before.startswith(name) else before)[-12:], box))
     return out
 
 
 def images(text: str) -> list[tuple[str, int | None, str]]:
-    """Every image in order as (file, scan page, caption or alternative text)."""
-    found = [(m.start(), *image_key(m[0]), _caption(m[0])) for m in _FILE_RE.finditer(text)]
-    for m in _CROP_RE.finditer(text):
-        field = dict(re.findall(r"(?m)^\|\s*(\w+)\s*=\s*(.*?)\s*$", m[0]))
-        found.append((m.start(), field["Image"], int(field["Page"]) if field.get("Page") else None, field.get("Alt", "")))
-    return [row[1:] for row in sorted(found)]
+    """Every image in reading order as (file, scan page, caption)."""
+    return [tuple(row[:3]) for row in pictures(text)]
+
+
+def _same_picture(live: Picture, ours: Picture) -> bool:
+    """A whole scan on the live page may become our crop; a crop there is ours only if it shows the same box."""
+    return live[:2] == ours[:2] and live.box in (None, ours.box)
 
 
 def _caption(link: str) -> str:
@@ -186,27 +210,40 @@ def crop(filename: str, page: int, box: list[int], size: list[int], alt: str, wi
 
 
 def layout(text: str) -> list[str]:
-    """Paragraphs, rows and spacing as readers see them, ignoring images and wrappers."""
+    """Paragraphs, rows and spacing as readers see them, ignoring images and wrappers.
+
+    A large centred title keeps a mark, so that centring an ordinary paragraph counts as a change.
+    """
     text = _WRAP_RE.sub("", strip_images(text))
-    text = re.sub(r"(?m)^(?:= (.+) =|\{\{center\|\{\{x-larger\|(.+)\}\}\}\})$", lambda m: m[1] or m[2], text)
+    text = re.sub(r"(?m)^(?:= (.+) =|\{\{center\|\{\{x-larger\|(.+)\}\}\}\})$", lambda m: "\x02" + (m[1] or m[2]), text)
     text = re.sub(r"(?m)[ \t]+$", "", text)
+    # A newline after <br> is invisible unless it starts a list item, cell, row, heading or paragraph.
+    text = re.sub(r"<br\s*/?>[ \t]*(?:\n(?![\n*#:;|!={]))?", "<br />", text)
     return [block for block in re.split(r"\n{2,}", text.strip("\n")) if block.strip()]
 
 
-def split_body(rest: str, whole: str, filename: str) -> tuple[str, str]:
-    """Find where the old body ends by its last book paragraph, then skip appended facsimiles."""
-    last = next(line for line in reversed(strip_images(whole).splitlines()) if line.strip())
+def split_body(rest: str, whole: str, filename: str, ours=()) -> tuple[str, str]:
+    """Find where the old body ends by its last book paragraph, then skip appended facsimiles.
+
+    ``ours`` are (file, page) of every image in our copies: those belong to the book even when they are
+    separate uploads, and must not stay behind below the transclusion.
+    """
+    last = next(line for line in reversed(_WRAP_RE.sub("", strip_images(whole)).splitlines()) if line.strip())
     if last == "|}":
         at = rest.rfind("\n|}") + 3 if "\n|}" in rest else -1
     else:
-        found = rest.rfind(last)
-        at = found + len(last) if found >= 0 else -1
+        lines = [m.end() for m in re.finditer(r"(?m)^" + re.escape(last) + r"$", rest)]
+        found = rest.rfind(last) if len(last) >= 12 else -1
+        at = lines[-1] if lines else found + len(last) if found >= 0 else -1
     if at < 0:
         raise PublicationError("主頁現版搵唔到書末，要人手核對。")
+    if not re.compile(r"(?:[ \t]|</div>|<br ?/?>)*(?:\n|\Z)").match(rest, at):
+        raise PublicationError("書末最後一句後面有其他字，要人手核對。")
     end = re.compile(r"\s*(?:</div>\s*)*").match(rest, at).end()
     while True:
         image = _FILE_RE.match(rest, end)
-        if not image or image_key(image[0])[0] != filename or image_key(image[0])[1] is None:
+        key = image_key(image[0]) if image else None
+        if not image or not (key in ours or key[0] == filename and key[1] is not None):
             return rest[:end], rest[end:]
         end = re.compile(r"\s*").match(rest, image.end()).end()
 
@@ -224,9 +261,15 @@ def differences(old: str, new: str, title: str = "", limit: int = 40, adopted: s
     """
     live, base = layout(old), layout(new)
     final = layout(adopted) if adopted is not None else None
-    if title and live[:1] != [title]:
-        base = base[1:] if base[:1] == [title] else base
-        final = final[1:] if final and final[:1] == [title] else final
+    if title:
+        title = base[0][1:] if base and base[0].startswith("\x02") else title
+
+        def opens(rows, n=1):
+            return [x.lstrip("\x02") for x in (rows or [])[:n]] == [title] * n
+        # The published page shows the title in its header, so the first of our title lines may be missing there.
+        if not opens(live) or opens(base, 2) and not opens(live, 2):
+            base = base[1:] if opens(base) else base
+            final = final[1:] if opens(final) else final
     whole_step, single = {}, {}
     for op, i1, i2, k1, k2 in _steps(base, final) if final is not None else ():
         if op != "equal":
@@ -240,8 +283,16 @@ def differences(old: str, new: str, title: str = "", limit: int = 40, adopted: s
         settled = whole_step.get((i1, i2)) == live[j1:j2] or (
             i2 - i1 == j2 - j1 and all(single.get(i) == live[j1 + i - i1] for i in range(i1, i2)))
         if final is None or not settled:
-            out.append(dict(現版="\n\n".join(live[j1:j2])[:400], 新稿="\n\n".join(base[i1:i2])[:400]))
+            out.append(_excerpt("\n\n".join(live[j1:j2]), "\n\n".join(base[i1:i2])))
     return out[:limit]
+
+
+def _excerpt(live: str, ours: str, size: int = 400) -> dict:
+    """Both sides from just before the first character that differs, so a long paragraph still shows why."""
+    first = next((i for i, (a, b) in enumerate(zip(live, ours)) if a != b), min(len(live), len(ours)))
+    start = max(0, first - 40)
+    cut = lambda text: (("…" if start else "") + text[start:start + size] + ("…" if len(text) > start + size else "")).replace("\x02", "")
+    return dict(現版=cut(live), 新稿=cut(ours))
 
 
 def headings(whole: str, levels=(2, 3)) -> list[tuple[int, str, str]]:
@@ -317,21 +368,27 @@ def embed(filename: str, sources: list[int], excluded=(), first: str = "", last:
 
 
 def rebuild_main(live: str, whole: str, filename: str, sources: list[int], title: str = "", head_edits=(),
-                 excluded=(), previous: str | None = None, embedded: str | None = None) -> dict:
+                 excluded=(), previous: str | None = None, embedded: str | None = None, dropped=()) -> dict:
     """Replace only the book text of the live page; everything around it stays byte for byte.
 
     ``previous`` is the wikitext of the copy that was published. Comparing the live page with it
     shows what other editors changed, separately from corrections made to the new copy.
+    ``dropped`` are our own facsimiles, as (file, page, caption), that were reviewed and are not carried over.
     """
     if re.search(r"<pages\b|\{\{\s*transclude pages", live, re.I):
         raise PublicationError("主頁已經有嵌入，要人手處理。")
     known = previous if previous is not None else whole
     head, rest = split_head(live)
     head = edit_head(head, list(head_edits))
+    before, new = pictures(known, title), pictures(whole)
+    ours = {row[:2] for row in before + new} | {tuple(row[:2]) for row in dropped}
     try:
-        body, tail = split_body(rest, known, filename)
-    except PublicationError:
-        body, tail = split_body(rest, whole, filename)
+        body, tail = split_body(rest, known, filename, ours)
+    except PublicationError as error:
+        try:
+            body, tail = split_body(rest, whole, filename, ours)
+        except PublicationError:
+            raise error from None
     added = not _ROBOT_RE.search(head + tail)
     if added:
         at = re.search(r"\{\{\s*(?:collection )?header\b", head, re.I).start()
@@ -340,34 +397,45 @@ def rebuild_main(live: str, whole: str, filename: str, sources: list[int], title
     # MobileFrontend lifts the first top-level paragraph above the images; without this line it takes the licence label.
     pointer = f"本書文字嵌入自[[Index:{filename}|逐頁校對頁]]，歡迎對照掃描修訂。"
     text = "\n\n".join(x for x in (head.rstrip(), pointer, contents(whole), embedded or embed(filename, sources, excluded), tail.strip()) if x)
-    before, now, new = placed_images(known, title), placed_images(body, title), images(whole)
-    attached = [row for row in now if row[0] == filename and row[1] and re.fullmatch(rf"第{row[1]}張原圖", row[2])
-                and row[:3] not in {x[:3] for x in before}]
-    settled = [row for row in now if row not in attached]
-    shown = {row[:2] for row in settled}
-    taken_down = [row[:3] for row in before if row[:2] not in shown]
-    before = [row for row in before if row[:2] in shown]
-    keys = [row[:2] for row in before]
-    foreign = []
+    now = pictures(body, title, group=False)
+    attached = [row for row in now if row.box is None and row.file == filename and row.page
+                and row.caption == f"第{row.page}張原圖" and row[:3] not in {x[:3] for x in before}]
+    settled, retired, left = [], [], [tuple(x) for x in dropped]
+    for row in now:
+        if row.box is None and row[:3] in left:
+            left.remove(row[:3])
+            retired.append(row[:3])
+        elif row not in attached:
+            settled.append(row)
+    attached = [row for row in attached if row[:3] not in retired]
+    # Every live image needs a counterpart in what we published, and every image we show needs one on the live page.
+    pool, foreign, others = list(before), [], []
     for row in settled:
-        if row[:2] in keys:
-            keys.remove(row[:2])
-        else:
+        twin = next((x for x in pool if _same_picture(row, x)), None)
+        if twin is None:
             foreign.append(row[:3])
-    if len({row[1] for row in attached}) != len(attached):
+        else:
+            pool.remove(twin)
+            others.append(row)
+    if len({row.page for row in attached}) != len(attached):
         foreign += [row[:3] for row in attached]
-    others = list(settled)
-    for row in foreign:
-        at = next((i for i, x in enumerate(others) if x[:3] == row), None)
-        if at is not None:
-            others.pop(at)
+    paired = list(before)
+    for row in pool:
+        paired.remove(row)
+    here, unmet = list(others), []
+    for row in new:
+        twin = next((x for x in here if _same_picture(x, row)), None)
+        if twin is None:
+            unmet.append(row[:3])
+        else:
+            here.remove(twin)
+    moved = [(tuple(a[:4]), tuple(b[:4])) for a, b in zip(others, paired) if a[:4] != b[:4]]
     return dict(text=text, removed=body, robot_added=added, differences=differences(body, known, title, adopted=whole),
                 corrections=differences(known, whole, title, limit=400) if previous is not None else [],
-                facsimiles_removed=[row[1] for row in attached], foreign_images=foreign,
-                images_added=[row for row in new if row[:2] not in {r[:2] for r in before} | {r[:2] for r in taken_down}],
-                taken_down=taken_down,
-                image_changes=[] if others == before else [(a, b) for a, b in zip(others, before) if a != b] or [(len(others), len(before))],
-                stale_notes=re.findall(r"[^。\n]*(?:原圖|原頁|附圖|書影)[^。\n]*。", head) if attached else [])
+                facsimiles_removed=[row.page for row in attached], facsimiles_retired=retired, foreign_images=foreign,
+                images_added=unmet, taken_down=[row[:3] for row in pool], image_changes=moved,
+                tail_images=[row[:3] for row in pictures(tail, group=False) if row[:2] in ours],
+                stale_notes=re.findall(r"[^。\n]*(?:原圖|原頁|附圖|書影)[^。\n]*。", head) if attached or retired else [])
 
 
 def seams(pages: list[dict], sources: list[int]) -> list[int]:

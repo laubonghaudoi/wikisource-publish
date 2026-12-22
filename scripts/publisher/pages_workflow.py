@@ -17,9 +17,9 @@ from urllib.parse import unquote
 from md_wikitext import Node, _parse, canonical_text, list_signatures, load_markdown, table_signatures
 from privacy_guard import check_outbound_text
 from publisher.models import CREDENTIALS, PublicationError, clients, digest, json_write, now
-from publisher.page_site import (contents, crop, embed, index_text, level_of, page_text, pagelist, parse_page, rebuild_main,
+from publisher.page_site import (contents, crop, embed, index_text, layout, level_of, page_text, pagelist, parse_page, rebuild_main,
                                  same_page, seams, section_of, simulate, simulate_raw, transcluded)
-from publisher.page_split import finish, partition, reorder, split_book
+from publisher.page_split import PageSplitError, finish, partition, reorder, split_book
 from publisher.validation import document_structure
 
 PAGE_SUMMARY = "據掃描件逐頁錄入本站既有錄文（AI 輔助轉錄，未經人手校對）"
@@ -28,6 +28,7 @@ FIX_SUMMARY = "對照掃描更正錄文（AI 輔助，未經人手校對）"
 INDEX_SUMMARY = "建立索引頁"
 MAIN_SUMMARY = "改為嵌入 Page: 掃描頁，取代原直接錄入正文（同一底本）"
 SLOW, FAST = 62, 6
+ADDED = "加圖:"
 JOB, JOURNAL = "pages-job.json", "pages-journal.jsonl"
 STAMPS = Path.home() / ".cache/wikisource-publish"
 _NUMBER = re.compile(r'<span[^>]*><span class="pagenum.*?</span></span></span>', re.S)
@@ -357,13 +358,64 @@ def _crop_images(pages: list[dict], texts: list[str], choices: dict, mapping: di
         hits = 0
         for page in pages:
             def swap(match):
-                return crop(source["filename"], source["page"], row["裁"], row["圖"], html.unescape(match[1]), row.get("闊", 380), limit)
+                boxes = row["裁"] if isinstance(row["裁"][0], list) else [row["裁"]]
+                widths = row.get("闊", 380)
+                widths = widths if isinstance(widths, list) else [widths] * len(boxes)
+                rows = [crop(source["filename"], source["page"], box, row["圖"], html.unescape(match[1]), width, limit)
+                        for box, width in zip(boxes, widths, strict=True)]
+                # Wider crops scroll inside their own box on a phone instead of widening the page.
+                return "\n\n".join(f'<div style="max-width:100%; overflow-x:auto;">\n{x}\n</div>' if width > 380 else x
+                                   for x, width in zip(rows, widths))
             page["body"], n = pattern.subn(swap, page["body"])
             hits += n
         texts = [pattern.sub(swap, text) for text in texts]
         if hits != 1:
             raise PublicationError(f"要裁嘅圖喺逐頁稿出現 {hits} 次：{target}")
     return texts
+
+
+def _spots(chunk: str, link: str):
+    """Places on one page where a picture may go, best first."""
+    yield f"\n\n{link}\n\n" + chunk.lstrip("\n")
+    yield chunk.rstrip("\n") + f"\n\n{link}\n\n"
+    if "\n\n" in chunk:
+        head, _, last = chunk.rpartition("\n\n")
+        yield f"{head}\n\n{link}\n\n{last}"
+
+
+def _place_images(body: str, added: dict, build) -> dict:
+    """Put each reviewed picture on its own page when the copy lacks it or keeps it elsewhere.
+
+    ``build`` cuts the text into pages. A place is accepted only if the whole book, read without
+    pictures, stays exactly the same: no sentence, list or table may be broken by the picture.
+    """
+    def reading(result):
+        return (layout(result["wikitext"]),
+                [(p["scan"], layout(p["body"]), p["header"], p["footer"]) for p in result["pages"]])
+
+    result = build(body)
+    if not added:
+        return result
+    plain = reading(result)
+    for key, row in added.items():
+        mark = f"<!-- scan {key} -->"
+        if body.count(mark) != 1 or not str(row.get("說明") or "").strip() or re.search(r"[\[\]()|{}\n]", row["說明"]):
+            raise PublicationError(f"加圖資料有誤：第 {key} 張。")
+        start = body.index(mark) + len(mark)
+        following = re.compile(r"<!-- scan \d+ -->").search(body, start)
+        end = following.start() if following else len(body)
+        for chunk in _spots(body[start:end], f"![{row['說明']}]({ADDED}{key})"):
+            try:
+                trial = body[:start] + chunk + body[end:]
+                got = build(trial)
+            except PageSplitError:
+                continue
+            if reading(got) == plain:
+                body, result = trial, got
+                break
+        else:
+            raise PublicationError(f"第 {key} 張放圖會斷開句子、列表或者表格，要人手定位置。")
+    return result
 
 
 def _parts(row: dict) -> list[dict]:
@@ -377,9 +429,20 @@ def _parts(row: dict) -> list[dict]:
             raise PublicationError(f"對照檔未記「{item['頁名']}」由邊張開始。")
         name = re.sub(r'[\s"<>|{}\[\]=]+', " ", item["頁名"].split("/", 1)[-1] if "/" in item["頁名"] else "卷首").strip()
         out.append(dict(title=item["頁名"], name=name, scan=start["張"], inside=start["頁中"], opening=start["開頭"]))
+    if out[0]["title"] != row["文庫主頁"]:
+        raise PublicationError("對照檔第一頁唔係主頁。")
     if len({p["name"] for p in out}) != len(out) or out[0]["scan"] != 1:
         raise PublicationError("分頁名重複，或者唔係由第一張開始。")
     return out
+
+
+_NOTHING = dict(robot_added=False, differences=[], corrections=[], facsimiles_removed=[], facsimiles_retired=[], foreign_images=[],
+                images_added=[], taken_down=[], image_changes=[], tail_images=[], stale_notes=[], outdated=[])
+
+
+def _name(row) -> str:
+    """Key for approving one image: file, scan page and caption together."""
+    return "|".join(str(x or "") for x in row[:3])
 
 
 def _collect(rows: list[dict], key: str) -> list:
@@ -403,8 +466,11 @@ def prepare(args) -> dict:
         raise PublicationError("倒裝本唔可以再分頁。")
     joins = row.get("倒讀接頁", {})
     arrange = (lambda text: reorder(text, order, joins)) if order else (lambda text: text)
+    # Joins found after publication are left out when rebuilding what was published.
+    published = {k: v for k, v in joins.items() if k not in row.get("倒讀新接", [])}
+    arrange_old = (lambda text: reorder(text, order, published)) if order else arrange
     decided = json.loads(Path(args.decisions).read_text(encoding="utf-8")) if args.decisions else {}
-    unknown = set(decided) - {"書影", "主頁附圖", "空白", "頁首", "頁碼表", "已核"}
+    unknown = set(decided) - {"書影", "加圖", "主頁附圖", "空白", "頁首", "頁碼表", "已核"}
     if unknown:
         raise PublicationError(f"決定檔有唔明嘅欄位：{sorted(unknown)}")
     accepted = {k for k, v in decided.get("已核", {}).items() if str(v or "").strip()}
@@ -421,12 +487,26 @@ def prepare(args) -> dict:
             facsimiles.append(item["本機"])
     choices = decided.get("書影", {})
     undecided = [x for x in facsimiles if not (_decided(choices, x, "留") or _decided(choices, x, "刪"))]
-    drop = [x for x in facsimiles if _decided(choices, x, "刪")]
-    result = split_book(arrange(body), mapping, drop_images=drop, order=order)
+    unknown = [x for x in choices if x not in mapping]
+    if unknown or any(row.get("裁") and isinstance(mapping[x], str) for x, row in choices.items()):
+        raise PublicationError(f"書影決定有對照檔冇嘅圖，或者想裁獨立上載嘅圖：{unknown[:3]}")
+    # Whole-page facsimiles may also be separate uploads without a scan number.
+    drop = [x for x in mapping if _decided(choices, x, "刪")]
+    added = decided.get("加圖", {})
+    remote_page = row.get("共享資源張次") or list(range(1, len(re.findall(r"<!-- scan \d+ -->", body)) + 1))
+    if any(not str(n).isdigit() or not 1 <= int(n) <= len(remote_page) for n in added):
+        raise PublicationError("加圖嘅張次超出原檔。")
+    mapping |= {ADDED + n: dict(filename=filename, page=remote_page[int(n) - 1]) for n in added}
+    choices = choices | {ADDED + n: x for n, x in added.items()}
+    twice = [n for n in added if any(mapping[x] == mapping[ADDED + n] for x in facsimiles if x not in drop)]
+    if twice:
+        raise PublicationError(f"呢啲張又加圖又留書影，會重複：{twice}")
+    result = _place_images(body, added, lambda text: split_book(arrange(text), mapping, drop_images=drop, order=order))
     pages = result["pages"]
     finish(pages)
     texts = partition(result, parts)
-    remote_page = row.get("共享資源張次") or list(range(1, len(pages) + 1))
+    if len(remote_page) != len(pages):
+        raise PublicationError("共享資源張次同館稿張數唔同。")
     sources = [remote_page[p["scan"] - 1] for p in pages]
     if sorted(sources) != list(range(1, len(pages) + 1)):
         raise PublicationError("共享資源張次唔係一對一。")
@@ -448,8 +528,18 @@ def prepare(args) -> dict:
     earlier = [None] * len(parts)
     if args.previous_text:
         _, old_body = load_markdown(Path(args.previous_text))
-        earlier = partition(split_book(arrange(old_body), mapping, drop_images=[x for x in drop if x in old_body], order=order), parts)
+        earlier = partition(split_book(arrange_old(old_body), mapping, drop_images=[x for x in drop if x in old_body], order=order), parts)
     mains, rebuilt, used = [], [], set()
+    captions, home = {}, {}
+    marks = list(re.finditer(r"<!-- scan (\d+) -->", body))
+    for k, mark in enumerate(marks):
+        chunk = body[mark.end() : marks[k + 1].start() if k + 1 < len(marks) else len(body)]
+        for caption, target in re.findall(r"!\[([^\]]*)\]\(<?([^)>]*)>?\)", chunk):
+            captions[target], home[target] = caption, int(mark[1])
+        for tag in re.findall(r"<img\b[^>]*>", chunk):
+            field = dict(re.findall(r'(\w+)="([^"]*)"', tag))
+            captions[field.get("src")], home[field.get("src")] = html.unescape(field.get("alt", "")), int(mark[1])
+    written = journal_rows(work, "完成")
     for i, part in enumerate(parts):
         begin = part["scan"] - 1
         end = len(pages) if i + 1 == len(parts) else parts[i + 1]["scan"] - (0 if parts[i + 1]["inside"] else 1)
@@ -458,12 +548,22 @@ def prepare(args) -> dict:
         if not first and f'<section begin="{part["name"]}" />' in pages[begin]["body"] and not last:
             first = part["name"]
         live = wiki.page(part["title"])
+        here = {p["scan"] for p in pages[begin:end]}
+        dropped = [(*((mapping[x]["filename"], mapping[x]["page"]) if isinstance(mapping[x], dict) else (mapping[x], None)), captions[x])
+                   for x in drop if home.get(x) in here]
         edits = [x for x in decided.get("頁首", []) if x["原文"] in (live["content"] or "")]
         used |= {x["原文"] for x in edits}
         tag = embed(filename, sources[begin:end], excluded, first, last)
-        rebuilt.append(rebuild_main(live["content"], texts[i], filename, sources, title if i == 0 else "", edits, excluded, earlier[i], tag))
+        done = written.get(part["title"], {})
+        finished = done.get("stage") == "main" and done.get("revid") == live["revid"]
+        if finished:
+            # Converted by an earlier run and untouched since: keep it, and only check that it shows the same pages.
+            rebuilt.append(dict(_NOTHING, text=live["content"], outdated=[] if tag in live["content"] else [part["title"]]))
+        else:
+            rebuilt.append(dict(_NOTHING, **rebuild_main(live["content"], texts[i], filename, sources, title if i == 0 else "", edits,
+                                                         excluded, earlier[i], tag, dropped)))
         mains.append(dict(title=part["title"], file=f"main-{i:02d}.wiki", whole=f"whole-{i:02d}.wiki", previous=f"previous-{i:02d}.wiki",
-                          begin=begin, end=end, first=first, last=last, base_revision=live["revid"], contents=contents(texts[i]),
+                          begin=begin, end=end, first=first, last=last, base_revision=live["revid"], finished=finished, contents=contents(texts[i]),
                           live=live["content"]))
     idle = [x["原文"][:30] for x in decided.get("頁首", []) if x["原文"] not in used]
     if idle:
@@ -499,9 +599,10 @@ def prepare(args) -> dict:
                differences=[dict(頁名=m["title"], **x) for m, row in zip(mains, rebuilt) for x in row["differences"]],
                robot_added=[m["title"] for m, row in zip(mains, rebuilt) if row["robot_added"]],
                facsimiles_removed=_collect(rebuilt, "facsimiles_removed"), foreign_images=_collect(rebuilt, "foreign_images"),
-               images_added=_collect(rebuilt, "images_added"), image_changes=_collect(rebuilt, "image_changes"),
-               taken_down=[x[1] for x in _collect(rebuilt, "taken_down") if x[1]], stale_notes=_collect(rebuilt, "stale_notes"),
-               images_undecided=undecided, images_dropped=drop, blank=empty, blank_unchecked=unchecked, excluded=excluded,
+               pictures_placed=sorted(map(int, added)),
+               images_added=[x for x in _collect(rebuilt, "images_added") if x[:2] not in {(filename, remote_page[int(n) - 1]) for n in added}], image_changes=_collect(rebuilt, "image_changes"),
+               taken_down=_collect(rebuilt, "taken_down"), tail_images=_collect(rebuilt, "tail_images"), outdated=_collect(rebuilt, "outdated"), stale_notes=_collect(rebuilt, "stale_notes"),
+               facsimiles_retired=[x[1] for x in _collect(rebuilt, "facsimiles_retired")], images_undecided=undecided, images_dropped=drop, blank=empty, blank_unchecked=unchecked, excluded=excluded,
                level_one=result["level_one"], seams=seams(pages, sources), manual=manual, pages=pages)
     names = {"index.wiki": index}
     for main, row, text in zip(mains, rebuilt, texts):
@@ -518,8 +619,10 @@ def prepare(args) -> dict:
         (undecided, "有書影未決定留定刪"),
         ([n for n in job["facsimiles_removed"] if not _decided(attached, n, "刪")], "主頁附圖要移走而未核准"),
         (waiting, "討論頁有未確認睇過嘅留言"),
-        ([x for x in job["foreign_images"] if f"捨棄圖片:{x[0]}" not in accepted], "會刪走唔係我方加嘅圖"),
-        (job["images_added"], "新稿有主頁原本冇嘅圖"),
+        ([x for x in job["foreign_images"] if "捨棄圖片:" + _name(x) not in accepted], "會刪走唔係我方加嘅圖"),
+        ([x for x in job["images_added"] if "補回圖:" + _name(x) not in accepted], "新稿有主頁現版冇嘅圖"),
+        (job["tail_images"], "書末之後仲有本書嘅圖，會重複"),
+        (job["outdated"], "已換嘅主頁同新稿嘅嵌入範圍唔同"),
         (job["image_changes"] and "主頁圖片" not in accepted, "圖片次序或者說明有變"),
         (unchecked, "有空白張未對圖"),
         (state["conflict"], "已有唔同嘅逐頁內容"), ([n for n in state["deleted"] if f"Page:{filename}/{n}" not in (args.recreate or [])], "寫過嘅逐頁頁面俾人刪咗"),
@@ -630,10 +733,19 @@ def publish(args) -> dict:
         waiting = [n for n in wanted if n not in state["present"] or n in state["update"]]
         if waiting:
             raise PublicationError(f"仲有 {len(waiting)} 張未寫好，唔可以換主頁。")
+        for main in job["mains"]:
+            numbers = job["sources"][main["begin"]:main["end"]]
+            for n, first, last in ((numbers[0], main["first"], ""), (numbers[-1], "", main["last"])):
+                if first or last:
+                    section_of(transcluded(state["present"][n]["content"]), first, last)
 
     results = []
     for main in job["mains"][1:] + job["mains"][:1]:
-        if main["title"] in journal_rows(work, "完成"):
+        done = journal_rows(work, "完成").get(main["title"])
+        if done or main.get("finished"):
+            live = wiki.page(main["title"])
+            if (not done or live["revid"] != done.get("revid")) and not re.search(r"<pages\b|\{\{Page:", live["content"] or ""):
+                raise PublicationError(f"「{main['title']}」換過之後俾人改返，要人手睇過先繼續。")
             continue
         ready()
         result = write(main["title"], (work / main["file"]).read_text(encoding="utf-8"), MAIN_SUMMARY, check=ready,
@@ -666,7 +778,8 @@ def verify(args) -> dict:
         regions = _containers(rendered)
         expected = _containers(wiki.parse(simulate_raw(rows, job["filename"]), main["title"])["html"])
         whole = wiki.parse((work / main["whole"]).read_text(encoding="utf-8"), main["title"])["html"]
-        got, want = [paragraphs(x) for x in regions], [paragraphs(x) for x in expected]
+        # A run of blank scans shows nothing; the site may or may not leave an empty box for it.
+        got, want = [x for x in map(paragraphs, regions) if x], [x for x in map(paragraphs, expected) if x]
         outside = _NUMBER.sub("", rendered)
         for region in regions:
             outside = outside.replace(region, "")

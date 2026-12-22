@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from publisher import pages_workflow as flow  # noqa: E402
 from publisher.models import PublicationError, digest, json_write  # noqa: E402
-from publisher.page_site import (contents, crop, embed, headings, images, index_text, pagelist, page_text,  # noqa: E402
+from publisher.page_site import (contents, crop, differences, embed, headings, images, index_text, pagelist, page_text,  # noqa: E402
                                  parse_page, rebuild_main, runs_of, same_page, seams, simulate)
 from publisher.page_split import PageSplitError, finish, partition, reorder, split_book  # noqa: E402
 
@@ -135,6 +135,18 @@ class ReversedTests(unittest.TestCase):
         text = simulate(result["pages"], "書.pdf", order)
         self.assertIn("English one&#32;two ends.", text)
         self.assertEqual(seams(result["pages"], order), [])
+        body = "<!-- scan 1 -->\n甲<!-- scan 2 -->乙。<!-- scan 3 -->\n\ntwo<!-- scan 4 -->\n\none"
+        pages = split_book(reorder(body, [1, 2, 4, 3], {}), {}, order=[1, 2, 4, 3])["pages"]
+        self.assertEqual([p["join"] for p in pages], ["start", "inline", "block", "block"])
+        with self.assertRaises(PageSplitError):
+            reorder(body, [1, 3, 2, 4], {})
+        body = body.replace("two<!-- scan 4 -->\n\none", "two<!-- scan 4 -->one")
+        with self.assertRaises(PageSplitError):
+            reorder(body, [1, 2, 4, 3], {})
+        body = "<!-- scan 1 -->\n甲。<!-- scan 2 -->\n\ntwo ends.<!-- scan 3 -->\n\nEnglish one"
+        for joins in ({"2": " "}, {"9": ""}, {"1": ""}):
+            with self.assertRaises(PageSplitError):
+                reorder(body, [1, 3, 2] if joins != {"2": " "} else [1, 2, 3], joins)
         for bad in ([1, 2], [1, 2, 2]):
             with self.assertRaises(PageSplitError):
                 reorder(body, bad, {})
@@ -174,6 +186,49 @@ class SiteTests(unittest.TestCase):
         for line in ("|bSize = 900", "|cWidth = 360", "|oTop = 90", "|oLeft = 180", "|Page = 5", "|Alt = 某 照"):
             self.assertIn(line + "\n", text)
         self.assertEqual(images(text), [("書.pdf", 5, "某 照")])
+        self.assertEqual(images(text + "\n\n" + text), [("書.pdf", 5, "某 照")])
+        pages = [dict(body="甲\n\n[[File:書.pdf|page=5|frameless|800px|alt=某照]]\n\n乙")]
+        choice = {"i.jpg": {"裁": [[0, 0, 100, 100], [200, 0, 300, 100]], "圖": [500, 700], "闊": [100, 120]}}
+        flow._crop_images(pages, [], choice, {"i.jpg": dict(filename="書.pdf", page=5)}, 900)
+        self.assertEqual(pages[0]["body"].count("CSS image crop"), 2)
+        pages = [dict(body="甲\n\n[[File:書.pdf|page=5|frameless|800px|alt=某照]]\n\n乙")]
+        choice["i.jpg"]["闊"] = [600, 600]
+        flow._crop_images(pages, [], choice, {"i.jpg": dict(filename="書.pdf", page=5)}, 9000)
+        self.assertEqual(pages[0]["body"].count("overflow-x:auto"), 2)
+        self.assertEqual(images(pages[0]["body"]), [("書.pdf", 5, "某照")])
+
+    def test_picture_goes_to_its_own_page_without_cutting_a_sentence(self):
+        row = {"說明": "相"}
+
+        def put(body, n, **kw):
+            images = {f"加圖:{n}": dict(filename="書.pdf", page=int(n))}
+            order = kw.get("order")
+            arrange = (lambda x: reorder(x, order, kw["joins"])) if order else (lambda x: x)
+            result = flow._place_images(body, {n: row}, lambda x: split_book(arrange(x), images, order=order))
+            return {p["scan"]: p["body"] for p in result["pages"]}
+        body = "<!-- scan 1 -->\n\n甲。\n\n乙半句<!-- scan 2 -->下半句。\n\n丙。\n\n<!-- scan 3 -->\n\n丁半句<!-- scan 4 -->完。\n\n戊半<!-- scan 5 -->句。\n"
+        self.assertTrue(put(body, "1")[1].startswith("[[File:書.pdf|page=1|"))
+        self.assertTrue(put(body, "2")[2].endswith("alt=相]]"))
+        self.assertRegex(put(body, "4")[4], r"^完。\n\n\[\[File:[^\]]*\]\]\n\n戊半$")
+        self.assertRegex(put(body, "5")[5], r"^句。\n\n\[\[File:")
+        items = "<!-- scan 1 -->\n\n文。\n\n- 甲\n- 乙\n<!-- scan 2 -->\n- 丙\n- 丁\n\n尾。\n"
+        self.assertRegex(put(items, "2")[2], r"^\* 丙\n\* 丁\n\n(?:尾。\n\n)?\[\[File:")
+        table = "<!-- scan 1 -->\n\n| 名 | 數 |\n|---|---|\n| 甲 | 一 |\n<!-- scan 2 -->\n| 乙 | 二 |\n\n尾。\n"
+        pages = put(table, "2")
+        self.assertNotIn("&#124;", pages[2])
+        self.assertIn("| 乙\n| 二", pages[2])
+        turned = "<!-- scan 1 -->\n\n中文。\n\n<!-- scan 2 -->\n\nlast words.\n\n<!-- scan 3 -->\n\nfirst\n"
+        pages = put(turned, "2", order=[1, 3, 2], joins={"2": " "})
+        self.assertRegex(pages[2], r"^last words\.\n\n\[\[File:")
+        for bad, n in (("<!-- scan 1 -->\n\n甲<!-- scan 2 -->乙<!-- scan 3 -->丙", "2"), (body, "9")):
+            with self.assertRaises(PublicationError):
+                put(bad, n)
+        for text in ("", "甲]]"):
+            row["說明"] = text
+            with self.assertRaises(PublicationError):
+                put(body, "1")
+
+    def test_crop_box_outside_the_scan_is_refused(self):
         with self.assertRaises(PublicationError):
             crop("書.pdf", 5, [300, 50, 100, 250], [500, 700], "", 400, 900)
 
@@ -217,6 +272,11 @@ class SiteTests(unittest.TestCase):
         self.assertIn(old, self.live)
         return rebuild_main(self.live.replace(old, new, 1), self.whole, "書.pdf", [1, 2], "書")
 
+    def test_line_break_spelling_is_not_an_edit(self):
+        same = lambda x, y: self.assertEqual(differences(x, y), [])
+        same("甲<br />\n乙<br>丙", "甲<br/>乙<br/>丙")
+        self.assertTrue(differences("甲<br />\n\n乙", "甲<br />乙"))
+
     def test_edits_by_others_are_reported(self):
         self.assertEqual(self.changed("甲。", "申。")["differences"], [dict(現版="申。", 新稿="甲。")])
         extra = "甲。丙　丁。\n\n* 一\n* 二"
@@ -234,6 +294,61 @@ class SiteTests(unittest.TestCase):
         result = self.changed("本文\n", "[[File:作者墓誌.jpg|thumb|墓誌]]\n\n本文\n")
         self.assertIn("[[File:作者墓誌.jpg|thumb|墓誌]]", result["text"])
         self.assertEqual((result["facsimiles_removed"], result["foreign_images"]), ([2], []))
+
+    def test_our_own_dropped_facsimile_is_not_taken_for_somebody_elses(self):
+        live = "{{header|title=書}}\n\n甲。\n\n[[File:書.pdf|page=2|frameless|800px|alt=原頁]]\n\n[[File:書.pdf|page=2|thumb|別人加]]\n\n乙。"
+        got = rebuild_main(live, "甲。\n\n乙。", "書.pdf", [1, 2], dropped=[("書.pdf", 2, "原頁")])
+        self.assertEqual(got["facsimiles_retired"], [("書.pdf", 2, "原頁")])
+        self.assertEqual(got["foreign_images"], [("書.pdf", 2, "別人加")])
+        self.assertEqual(rebuild_main(live, "甲。\n\n乙。", "書.pdf", [1, 2])["facsimiles_retired"], [])
+
+    def test_every_picture_is_accounted_for(self):
+        head, own = "{{header|title=書}}\n\n", "[[File:自己上載.jpg|thumb|alt=圖一]]"
+        ours = "甲。\n\n乙。\n\n" + own
+        # A separate upload that closes the book must not stay behind below the transclusion.
+        got = rebuild_main(head + ours + "\n\n[[Category:書]]", ours, "書.pdf", [1])
+        self.assertNotIn("自己上載", got["text"])
+        self.assertIn("[[Category:書]]", got["text"])
+        self.assertEqual((got["foreign_images"], got["images_added"], got["tail_images"]), ([], [], []))
+        # Nor when somebody has put a note in front of it: then it would show twice.
+        got = rebuild_main(head + "甲。\n\n乙。\n\n後人按。\n\n" + own, ours, "書.pdf", [1])
+        self.assertEqual(got["tail_images"], [("自己上載.jpg", None, "圖一")])
+        # A picture somebody removed is not put back without a decision, with or without the earlier copy.
+        for previous in (None, ours):
+            got = rebuild_main(head + "甲。\n\n乙。", ours, "書.pdf", [1], previous=previous)
+            self.assertEqual(got["images_added"], [("自己上載.jpg", None, "圖一")])
+
+    def test_crops_on_the_live_page_belong_to_others_unless_identical(self):
+        head, scan = "{{header|title=書}}\n\n甲。\n\n", "[[File:書.pdf|page=2|frameless|800px|alt=原頁]]"
+        mine = crop("書.pdf", 2, [0, 0, 100, 100], [500, 700], "原頁", 100, 900)
+        theirs = crop("書.pdf", 2, [50, 0, 150, 100], [500, 700], "原頁", 100, 900)
+        got = rebuild_main(head + theirs + "\n\n乙。", "甲。\n\n乙。", "書.pdf", [1, 2], dropped=[("書.pdf", 2, "原頁")])
+        self.assertEqual((got["facsimiles_retired"], got["foreign_images"]), ([], [("書.pdf", 2, "原頁")]))
+        got = rebuild_main(head + mine + "\n\n" + theirs + "\n\n乙。", "甲。\n\n" + scan + "\n\n乙。", "書.pdf", [1, 2])
+        self.assertEqual(len(got["foreign_images"]), 2)
+        got = rebuild_main(head + scan + "\n\n乙。", "甲。\n\n" + mine + "\n\n乙。", "書.pdf", [1, 2])
+        self.assertEqual((got["foreign_images"], got["images_added"], got["image_changes"]), ([], [], []))
+
+    def test_end_of_book(self):
+        head, last = "{{header|title=書}}\n\n", "合行令仰該縣長遵照辦理切切勿違"
+        wide = '<div style="max-width:100%; overflow-x:auto;">\n' + crop("書.pdf", 2, [0, 0, 400, 300], [500, 700], "圖", 600, 900) + "\n</div>"
+        got = rebuild_main(head + last + "\n\n[[File:書.pdf|page=2|frameless|alt=圖]]\n\n{{PD}}", last + "\n\n" + wide, "書.pdf", [1, 2])
+        self.assertTrue(got["text"].endswith("{{PD}}"))
+        for extra in ("此令。", "<ref>別人加註</ref>"):
+            with self.assertRaises(PublicationError):
+                rebuild_main(head + last + extra + "\n\n{{PD}}", last, "書.pdf", [1])
+
+    def test_differences_show_and_keep_what_readers_see(self):
+        long = "字" * 600
+        shown = differences(long + "別人加", long)[0]["現版"]
+        self.assertIn("別人加", shown)
+        for live, ours in (("甲<br />\n* 乙", "甲<br />* 乙"), ("甲<br />\n== 乙 ==", "甲<br />== 乙 =="),
+                           ("文。\n\n{{center|{{x-larger|乙}}}}", "文。\n\n乙")):
+            self.assertTrue(differences(live, ours), live)
+        title = "{{center|{{x-larger|書}}}}\n\n書\n\n甲。"
+        for live in ("書\n\n甲。", "{{center|{{x-larger|書}}}}\n\n書\n\n甲。"):
+            self.assertEqual(differences(live, title, "書 (某本)"), [])
+        self.assertTrue(differences("甲。", title, "書 (某本)"))
 
     def test_text_added_after_the_book_is_kept(self):
         self.assertIn("後人補註。", self.changed("本文\n", "後人補註。\n\n本文\n")["text"])
@@ -420,6 +535,27 @@ class PublishTests(unittest.TestCase):
     def improve(self, wiki, change):
         wiki.pages["Page:書.pdf/1"] = change(wiki.pages["Page:書.pdf/1"])
         wiki.revs["Page:書.pdf/1"] = 999
+
+    def test_lost_section_tags_stop_the_main_page(self):
+        mains = [dict(self.job["mains"][0], first="上", last="")]
+        wiki = FakeWiki()
+        self.write_job(mains=mains)
+        self.run_stage(wiki, "index")
+        self.run_stage(wiki, "pages")
+        with self.assertRaisesRegex(PublicationError, "冇分段"):
+            self.run_stage(wiki, "main")
+        self.assertNotIn("書", [e["title"] for e in wiki.edits])
+
+    def test_reverted_main_page_is_not_skipped_quietly(self):
+        wiki = FakeWiki()
+        for stage in ("index", "pages", "main"):
+            self.run_stage(wiki, stage)
+        wiki.pages["書"], wiki.revs["書"] = "原來正文", 999
+        with self.assertRaisesRegex(PublicationError, "俾人改返"):
+            self.run_stage(wiki, "main")
+        wiki.pages["書"] = '有人改過頁首 <pages index="書.pdf" from="1" to="2" />'
+        self.run_stage(wiki, "main")
+        self.assertEqual([e["title"] for e in wiki.edits].count("書"), 1)
 
     def test_raised_level_passes_but_changed_text_needs_review(self):
         wiki = FakeWiki(pages={"Index:書.pdf": "索引"})
@@ -634,6 +770,92 @@ class PublishTests(unittest.TestCase):
         self.assertTrue(flow.leaks("<p>== 題 ==</p>"))
         self.assertTrue(flow.leaks("<p>|- 甲</p>"))
 
+
+
+class PrepareTests(unittest.TestCase):
+    """The whole prepare step on a two-part book in a throwaway library."""
+
+    TEXT = ("---\ntitle: 書\n---\n<!-- scan 1 -->\n\n上篇文字。\n\n![第1張](images/1.jpg)\n\n<!-- scan 2 -->\n\n上篇末。\n\n"
+            "<!-- scan 3 -->\n\n## 下篇\n\n下篇文字。\n\n<!-- scan 4 -->\n\n下篇末。\n")
+    ROOT = "{{header|title=書}}\n{{robot made}}\n\n上篇文字。\n\n[[File:書.pdf|page=1|frameless|800px|alt=第1張]]\n\n上篇末。\n\n* [[書/下篇]]"
+    PART = "{{header|title=書/下篇}}\n{{robot made}}\n\n== 下篇 ==\n\n下篇文字。\n\n下篇末。\n"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        folder = self.root / "藏書/MH0001"
+        folder.mkdir(parents=True)
+        (self.root / "工具").mkdir()
+        (self.root / "工具/共用.py").write_text(f"def record_dir(r):\n    return {str(self.root / '藏書')!r} + '/' + r\n", encoding="utf-8")
+        (folder / "記錄.yaml").write_text("author: [某]\ntexts:\n- file: 書.md\n", encoding="utf-8")
+        (folder / "書.md").write_text(self.TEXT, encoding="utf-8")
+        start = lambda n, text: {"張": n, "頁中": False, "開頭": text}
+        (self.root / "對照.jsonl").write_text(flow.json.dumps({
+            "登錄號": "MH0001", "文庫主頁": "書", "共享資源檔": "書.pdf", "共享資源SHA1": "s",
+            "頁": [{"頁名": "書", "分頁起點": start(1, "上篇文字"), "圖片": [{"本機": "images/1.jpg", "檔名": "書.pdf", "張": 1}]},
+                  {"頁名": "書/下篇", "分頁起點": start(3, "下篇"), "圖片": []}]}, ensure_ascii=False) + "\n", encoding="utf-8")
+        self.wiki = FakeWiki(pages={"書": self.ROOT, "書/下篇": self.PART})
+        self.addCleanup(sys.modules.pop, "共用", None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def prepare(self, **decided):
+        (self.root / "決定.json").write_text(flow.json.dumps(decided or {"書影": {"images/1.jpg": {"處理": "刪", "理由": "文字已錄"}}}), encoding="utf-8")
+        args = SimpleNamespace(library=str(self.root), record="MH0001", mapping=str(self.root / "對照.jsonl"), workdir=str(self.root / "工作"),
+                               decisions=str(self.root / "決定.json"), previous_text=None, account=None, watch=None, credentials=None,
+                               talk_seen=[1], keep=None, recreate=None)
+        with mock.patch.object(flow, "_login", return_value=(FakeCommons(pages=4), self.wiki)), \
+                mock.patch.object(flow, "STAMPS", self.root / "stamps"), \
+                mock.patch.object(flow, "preview", return_value={"ok": True}):
+            return flow.prepare(args)
+
+    def test_clean_book(self):
+        job = self.prepare()
+        self.assertEqual((job["blockers"], job["facsimiles_retired"]), ([], [1]))
+        text = (self.root / "工作/main-01.wiki").read_text(encoding="utf-8")
+        self.assertIn('<pages index="書.pdf" from="3" to="4" />', text)
+
+    def test_only_the_part_that_showed_a_facsimile_may_lose_it(self):
+        self.wiki.pages["書/下篇"] = self.PART.replace("下篇文字。", "下篇文字。\n\n[[File:書.pdf|page=1|thumb|alt=第1張]]")
+        self.assertIn("會刪走唔係我方加嘅圖", self.prepare()["blockers"])
+        drop = {"書影": {"images/1.jpg": {"處理": "刪", "理由": "文字已錄"}}}
+        self.assertEqual(self.prepare(**drop, 已核={"捨棄圖片:書.pdf|1|第1張": "睇過"})["blockers"], [])
+        self.assertNotEqual(self.prepare(**drop, 已核={"捨棄圖片:書.pdf": "太闊"})["blockers"], [])
+
+    def test_missing_picture_needs_a_decision(self):
+        self.wiki.pages["書"] = self.ROOT.replace("[[File:書.pdf|page=1|frameless|800px|alt=第1張]]\n\n", "")
+        keep = {"書影": {"images/1.jpg": {"處理": "留", "理由": "插圖"}}}
+        self.assertEqual(self.prepare(**keep)["blockers"], ["新稿有主頁現版冇嘅圖"])
+        self.assertEqual(self.prepare(**keep, 已核={"補回圖:書.pdf|1|第1張": "睇過"})["blockers"], [])
+
+    def test_separate_uploads_can_be_dropped_too(self):
+        path = self.root / "對照.jsonl"
+        path.write_text(path.read_text(encoding="utf-8").replace('"檔名": "書.pdf", "張": 1', '"檔名": "第1張.jpg"'), encoding="utf-8")
+        self.wiki.pages["書"] = self.ROOT.replace("書.pdf|page=1", "第1張.jpg")
+        job = self.prepare()
+        self.assertEqual((job["blockers"], job["facsimiles_retired"]), ([], [None]))
+        self.assertNotIn("第1張.jpg", "".join(p["body"] for p in job["pages"]))
+        for bad in ({"images/9.jpg": {"處理": "刪", "理由": "冇呢張"}}, {"images/1.jpg": {"處理": "留", "理由": "圖", "裁": [0, 0, 1, 1], "圖": [2, 2]}}):
+            with self.assertRaises(PublicationError):
+                self.prepare(書影=bad)
+
+    def test_same_scan_is_not_placed_and_kept(self):
+        with self.assertRaisesRegex(PublicationError, "會重複"):
+            self.prepare(書影={"images/1.jpg": {"處理": "留", "理由": "插圖"}}, 加圖={"1": {"說明": "插圖"}})
+
+    def test_half_converted_book_can_be_prepared_again(self):
+        self.prepare()
+        done = (self.root / "工作/main-01.wiki").read_text(encoding="utf-8")
+        self.wiki.pages["書/下篇"], self.wiki.revs["書/下篇"] = done, 50
+        flow._write_journal(self.root / "工作", title="書/下篇", state="完成", stage="main", revid=50, status="edited")
+        self.wiki.pages["書"] = self.ROOT.replace("上篇末。", "上篇末。\n\n別人加一段。\n\n上篇末。")
+        job = self.prepare()
+        self.assertEqual([m["finished"] for m in job["mains"]], [False, True])
+        self.assertEqual(job["blockers"], ["主頁現版同上次館稿有出入"])
+        self.wiki.revs["書/下篇"] = 51
+        with self.assertRaisesRegex(PublicationError, "已經有嵌入"):
+            self.prepare()
 
 if __name__ == "__main__":
     unittest.main()

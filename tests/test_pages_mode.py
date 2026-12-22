@@ -117,6 +117,18 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(texts, ["甲。\n", "== 第二章 ==\n\n丙。\n"])
         self.assertNotIn("section", result["pages"][1]["body"])
 
+    def test_corrected_opening_is_still_found(self):
+        body = "<!-- scan 1 -->\n甲。<!-- scan 2 -->乙。\n\n## 敎育文化類\n\n### 壹、國民敎育\n\n一、發展國民敎育之辦法。\n\n末段另外一句說話，同開頭冇相干。\n"
+        part = dict(self.parts[1], opening="##教育文化類###壹、國民教育一、發展國民教育之辦法。")
+        texts = partition(split_book(body, {}), [self.parts[0], part])
+        self.assertTrue(texts[1].startswith("== 敎育文化類 =="))
+        self.assertTrue(texts[0].endswith("乙。\n"))
+
+    def test_corrected_opening_with_two_likely_starts_is_refused(self):
+        body = "<!-- scan 1 -->\n甲。<!-- scan 2 -->乙。\n\n第一次會議決議案執行情形如下。\n\n第二次會議決議案執行情形如下。\n"
+        with self.assertRaises(PageSplitError):
+            partition(split_book(body, {}), [self.parts[0], dict(self.parts[1], opening="第三次會議決議案執行情形如下。")])
+
     def test_unclear_start_is_refused(self):
         body = "<!-- scan 1 -->\n甲。<!-- scan 2 -->乙。\n\n丙丙。\n\n丙丙。\n"
         with self.assertRaises(PageSplitError):

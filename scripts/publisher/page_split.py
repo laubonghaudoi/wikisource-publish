@@ -8,6 +8,7 @@ separator, strips trailing whitespace and puts a page-number span before each pa
 from __future__ import annotations
 
 import re
+from difflib import SequenceMatcher
 
 import md_wikitext as W
 from md_wikitext import ConversionError, Node
@@ -353,6 +354,21 @@ def _visible(text: str) -> str:
     return re.sub(r"&#\d+;|[\W_]+", "", text)
 
 
+def _corrected_opening(text: str, opening: str) -> list[int]:
+    """The one paragraph that begins almost like ``opening``, for a book proofread since it was published."""
+    opening, found = opening[:40], {}
+    if len(opening) < 8:
+        return []
+    for m in re.finditer(r"\n{2,}", text):
+        rest = _visible(text[m.end():])
+        size = min(len(opening), len(rest))
+        # Corrections replace a character here and there, so most of the first eight stay in place.
+        if size >= 8 and sum(a == b for a, b in zip(opening[:8], rest)) >= 5:
+            if SequenceMatcher(None, opening[:size], rest[:size], autojunk=False).ratio() >= 0.75:
+                found[len(rest)] = m.end()  # breaks around an empty block count once, at the last
+    return list(found.values())
+
+
 def partition(result: dict, parts: list[dict]) -> list[str]:
     """Cut the whole text where each published subpage begins and mark mid-page starts with sections.
 
@@ -377,6 +393,8 @@ def partition(result: dict, parts: list[dict]) -> list[str]:
                     if spots and not _visible(text[spots[-1] : m.end()]):
                         spots.pop()
                     spots.append(m.end())
+            if not spots:
+                spots = _corrected_opening(text, _visible(part["opening"]))
             if not opening or len(spots) != 1:
                 raise PageSplitError(f"第 {part['scan']} 張搵唔到「{part['name']}」由邊度開始。")
             begin += spots[0]

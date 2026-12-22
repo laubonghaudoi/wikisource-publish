@@ -199,8 +199,26 @@ def _openers(stack: list[str], inside: str | None) -> str:
     return out
 
 
-def split_book(body: str, image_map: dict, *, drop_images=(), keep_h1: bool = False) -> dict:
-    """Return per-page parts plus the uncut wikitext; raises when the cut would alter content."""
+def reorder(body: str, order: list[int], joins: dict[str, str]) -> str:
+    """Put a book bound from both ends into reading order. ``joins`` lists pages continuing a sentence."""
+    marks = list(MARK.finditer(body))
+    if [m[1] for m in marks] != [str(n) for n in range(1, len(marks) + 1)] or sorted(order) != list(range(1, len(marks) + 1)):
+        raise PageSplitError("閱讀次序同頁標唔相符。")
+    text = {int(m[1]): body[m.end() : marks[i + 1].start() if i + 1 < len(marks) else len(body)] for i, m in enumerate(marks)}
+    out = ""
+    for n in order:
+        chunk = text[n]
+        if str(n) in joins:
+            if joins[str(n)] not in ("", " ") or not chunk.strip():
+                raise PageSplitError(f"第 {n} 張嘅接頁資料有誤。")
+            out = out.rstrip() + f"<!-- scan {n} -->" + joins[str(n)] + chunk.lstrip()
+        else:
+            out = out.rstrip() + f"\n\n<!-- scan {n} -->\n\n" + chunk.lstrip("\n")
+    return out
+
+
+def split_book(body: str, image_map: dict, *, drop_images=(), keep_h1: bool = False, order: list[int] | None = None) -> dict:
+    """Return per-page parts, in reading order, plus the uncut wikitext; raises when the cut would alter content."""
     if not MARK.search(body):
         raise PageSplitError("正文冇頁標。")
     if MARK.sub("", body[: MARK.search(body).start()]).strip():
@@ -220,7 +238,8 @@ def split_book(body: str, image_map: dict, *, drop_images=(), keep_h1: bool = Fa
         raise PageSplitError(f"要刪嘅書影喺正文搵唔到：{sorted(missing)[:3]}")
     _hoist(root)
     numbers = _plant(root)
-    if [int(n) for n in numbers] != list(range(1, len(numbers) + 1)):
+    order = order or list(range(1, len(numbers) + 1))
+    if [int(n) for n in numbers] != order:
         raise PageSplitError("頁標唔連續。")
     converter = W._Converter(image_map, footnotes=footnotes)
     marked = _relocate(converter.blocks(root.children).rstrip() + "\n")
@@ -233,10 +252,16 @@ def split_book(body: str, image_map: dict, *, drop_images=(), keep_h1: bool = Fa
     if raw[0].strip():
         raise PageSplitError("第一頁之前有內容。")
     pages = _assemble(raw[1:])
+    for page, n in zip(pages, order):
+        page["scan"] = n
+    starts, at = {}, len(raw[0])
+    for page, text in zip(pages, raw[1:]):
+        starts[page["scan"]] = at
+        at += len(text)
     whole = re.sub(_SENT, "", marked)
     if _squash(rejoin(pages)) != _squash(whole):
         raise PageSplitError("各頁拼返同全本唔一致。")
-    return {"pages": pages, "wikitext": whole, "images": converter.images, "dropped_images": dropped, "level_one": level_one}
+    return {"pages": pages, "wikitext": whole, "images": converter.images, "dropped_images": dropped, "level_one": level_one, "starts": starts}
 
 
 def _assemble(raw: list[str]) -> list[dict]:
@@ -312,6 +337,67 @@ def _join(left: dict, right: dict, gap: str, stack: list[str]) -> None:
     if stack:
         left["footer"] = _closers(stack)
         right["header"] = _openers(stack, inside)
+
+
+def _visible(text: str) -> str:
+    """Letters and figures of a wikitext block, enough to recognise where it begins."""
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)|\[\[File:[^\]]*\]\]|<[^>]+>|\{\{center\||\{\{x-larger\|", "", text)
+    text = re.sub(r'(?m)^\{\|[^\n]*|(?:rowspan|colspan)="\d+"|style="[^"]*"', "", text)
+    return re.sub(r"&#\d+;|[\W_]+", "", text)
+
+
+def partition(result: dict, parts: list[dict]) -> list[str]:
+    """Cut the whole text where each published subpage begins and mark mid-page starts with sections.
+
+    ``parts`` lists ``name``, ``scan``, ``inside`` and ``opening`` in reading order. Pages holding two
+    parts get ``pieces``: the text each part transcludes from that page.
+    """
+    whole, pages = result["wikitext"], {p["scan"]: p for p in result["pages"]}
+    cuts = []
+    for i, part in enumerate(parts):
+        begin = result["starts"][part["scan"]]
+        if i == 0:
+            cuts.append(0)
+            continue
+        if part["inside"]:
+            following = [s for s in result["starts"].values() if s > begin]
+            text = whole[begin : min(following, default=len(whole))]
+            opening = _visible(part["opening"])[:16]
+            spots = []
+            for m in re.finditer(r"\n{2,}", text):
+                rest = _visible(text[m.end():])[: len(opening)]
+                if rest == opening or (len(rest) >= 4 and opening.startswith(rest)):
+                    spots.append(m.end())
+            if not opening or len(spots) != 1:
+                raise PageSplitError(f"第 {part['scan']} 張搵唔到「{part['name']}」由邊度開始。")
+            begin += spots[0]
+        cuts.append(begin)
+    if cuts != sorted(cuts) or len(set(cuts)) != len(cuts):
+        raise PageSplitError("分頁次序有誤。")
+    texts = [re.sub(r"\n{3,}", "\n\n", whole[a:b]).strip("\n") + "\n" for a, b in zip(cuts, cuts[1:] + [len(whole)])]
+    if _squash("".join(texts)) != _squash(whole):
+        raise PageSplitError("各分頁拼返同全本唔一致。")
+    for scan in {p["scan"] for p in parts[1:] if p["inside"]}:
+        page = pages[scan]
+        begin = result["starts"][scan]
+        raw_end = min((s for s in result["starts"].values() if s > begin), default=len(whole))
+        here = [i for i, c in enumerate(cuts) if i and parts[i]["scan"] == scan and parts[i]["inside"]]
+        if any(parts[i]["scan"] == scan and not parts[i]["inside"] for i in range(1, len(parts))):
+            here.insert(0, next(i for i in range(1, len(parts)) if parts[i]["scan"] == scan and not parts[i]["inside"]))
+            edges, names = [begin] + [cuts[i] for i in here[1:]] + [raw_end], [parts[i]["name"] for i in here]
+        else:
+            edges, names = [begin] + [cuts[i] for i in here] + [raw_end], [parts[here[0] - 1]["name"]] + [parts[i]["name"] for i in here]
+        if page["header"] or page["footer"]:
+            raise PageSplitError(f"第 {scan} 張有跨頁表格，分章位要人手處理。")
+        pieces = {}
+        for k, name in enumerate(names):
+            chunk = whole[edges[k] : edges[k + 1]].strip(" \t\r\n")
+            lead = page["lead"] if k == 0 else ("\n" if chunk[:1] in tuple("=*#:;") or chunk.startswith("{|") else "")
+            pieces[name] = lead + chunk + (page["tail"] if k == len(names) - 1 else "")
+        page["pieces"] = pieces
+        page["body"] = "\n\n".join(f'<section begin="{n}" />{t}<section end="{n}" />' for n, t in pieces.items())
+        page["lead"] = page["tail"] = ""
+    return texts
 
 
 def finish(pages: list[dict]) -> None:

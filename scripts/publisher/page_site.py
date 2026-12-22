@@ -44,15 +44,21 @@ def same_page(left: str, right: str) -> bool:
                for k in ("level", "header", "body", "footer"))
 
 
-def ranges(numbers: list[int]) -> list[tuple[int, int]]:
-    """Group source page numbers, in reading order, into ascending runs of at most 1000 pages."""
+def runs_of(numbers: list[int]) -> list[list[int]]:
+    """Group source pages, in reading order, into ascending runs (at most 1000) and descending runs.
+
+    <pages> cannot count down, so descending runs are transcluded page by page.
+    """
     runs: list[list[int]] = []
     for n in numbers:
-        if runs and n == runs[-1][1] + 1 and n - runs[-1][0] < 1000:
-            runs[-1][1] = n
+        run = runs[-1] if runs else None
+        if run and n == run[-1] + 1 and (len(run) == 1 or run[0] < run[-1]) and len(run) < 1000:
+            run.append(n)
+        elif run and n == run[-1] - 1 and (len(run) == 1 or run[0] > run[-1]):
+            run.append(n)
         else:
-            runs.append([n, n])
-    return [tuple(r) for r in runs]
+            runs.append([n])
+    return runs
 
 
 def pagelist(total: int, folio: dict | None, sources: list[int]) -> str:
@@ -256,7 +262,13 @@ def contents(whole: str) -> str:
     rows = headings(whole)
     if len(rows) < 2:
         return ""
-    lines = "\n".join("*" * (level - 1) + f" [[#{target}|{label}]]" for level, target, label in rows)
+    lines, open_levels = [], []
+    for level, target, label in rows:
+        while open_levels and open_levels[-1] >= level:
+            open_levels.pop()
+        open_levels.append(level)
+        lines.append("*" * len(open_levels) + f" [[#{target}|{label}]]")
+    lines = "\n".join(lines)
     return "{{Auxiliary Table of Contents/s|style=display:flow-root}}\n" + lines + "\n{{Auxiliary Table of Contents/e}}"
 
 
@@ -276,20 +288,36 @@ def edit_head(head: str, edits: list[dict]) -> str:
     return head
 
 
-def embed(filename: str, sources: list[int], excluded=()) -> str:
-    """One <pages> tag per ascending run; duplicate scans are transcribed but not transcluded."""
+def embed(filename: str, sources: list[int], excluded=(), first: str = "", last: str = "") -> str:
+    """One <pages> tag per ascending run; duplicate scans are transcribed but not transcluded.
+
+    ``first`` and ``last`` name the section to start from on the first page and to stop after on the last.
+    """
+    runs = runs_of(sources)
     out = []
-    for a, b in ranges(sources):
+    for k, numbers in enumerate(runs):
+        a, b = numbers[0], numbers[-1]
+        begin, stop = first if k == 0 else "", last if k == len(runs) - 1 else ""
+        if b < a:
+            if begin or stop:
+                raise PublicationError("倒讀部分唔可以再分章。")
+            pages = "".join(f"{{{{Page:{filename}/{n}}}}}" for n in numbers if n not in excluded)
+            out.append(f'<div class="prp-pages-output" lang="zh-Hant">\n{pages}\n</div>')
+            continue
         skip = [n for n in sorted(excluded) if a <= n <= b]
         if len(skip) == b - a + 1:
             continue
         extra = f' exclude="{",".join(map(str, skip))}"' if skip else ""
+        if begin and begin == stop and a == b:
+            extra += f' onlysection="{begin}"'
+        else:
+            extra += (f' fromsection="{begin}"' if begin else "") + (f' tosection="{stop}"' if stop else "")
         out.append(f'<pages index="{filename}" from="{a}" to="{b}"{extra} />')
     return "\n\n".join(out)
 
 
 def rebuild_main(live: str, whole: str, filename: str, sources: list[int], title: str = "", head_edits=(),
-                 excluded=(), previous: str | None = None) -> dict:
+                 excluded=(), previous: str | None = None, embedded: str | None = None) -> dict:
     """Replace only the book text of the live page; everything around it stays byte for byte.
 
     ``previous`` is the wikitext of the copy that was published. Comparing the live page with it
@@ -311,11 +339,14 @@ def rebuild_main(live: str, whole: str, filename: str, sources: list[int], title
         head = head[:end] + "\n" + ROBOT + head[end:]
     # MobileFrontend lifts the first top-level paragraph above the images; without this line it takes the licence label.
     pointer = f"本書文字嵌入自[[Index:{filename}|逐頁校對頁]]，歡迎對照掃描修訂。"
-    text = "\n\n".join(x for x in (head.rstrip(), pointer, contents(whole), embed(filename, sources, excluded), tail.strip()) if x)
+    text = "\n\n".join(x for x in (head.rstrip(), pointer, contents(whole), embedded or embed(filename, sources, excluded), tail.strip()) if x)
     before, now, new = placed_images(known, title), placed_images(body, title), images(whole)
     attached = [row for row in now if row[0] == filename and row[1] and re.fullmatch(rf"第{row[1]}張原圖", row[2])
                 and row[:3] not in {x[:3] for x in before}]
     settled = [row for row in now if row not in attached]
+    shown = {row[:2] for row in settled}
+    taken_down = [row[:3] for row in before if row[:2] not in shown]
+    before = [row for row in before if row[:2] in shown]
     keys = [row[:2] for row in before]
     foreign = []
     for row in settled:
@@ -333,45 +364,67 @@ def rebuild_main(live: str, whole: str, filename: str, sources: list[int], title
     return dict(text=text, removed=body, robot_added=added, differences=differences(body, known, title, adopted=whole),
                 corrections=differences(known, whole, title, limit=400) if previous is not None else [],
                 facsimiles_removed=[row[1] for row in attached], foreign_images=foreign,
-                images_added=[row for row in new if row[:2] not in {r[:2] for r in before}],
+                images_added=[row for row in new if row[:2] not in {r[:2] for r in before} | {r[:2] for r in taken_down}],
+                taken_down=taken_down,
                 image_changes=[] if others == before else [(a, b) for a, b in zip(others, before) if a != b] or [(len(others), len(before))],
                 stale_notes=re.findall(r"[^。\n]*(?:原圖|原頁|附圖|書影)[^。\n]*。", head) if attached else [])
 
 
 def seams(pages: list[dict], sources: list[int]) -> list[int]:
-    """Scans where a new <pages> run starts in the middle of a paragraph, list or table."""
-    bad, last = [], None
-    for page, n in zip(pages, sources):
-        if last is not None and n != last + 1:
-            following = next((p for p in pages[pages.index(page):] if p["body"] and not p.get("excluded")), None)
+    """Scans where a new transcluded run starts in the middle of a paragraph, list or table."""
+    bad, at = [], 0
+    for run in runs_of(sources):
+        if at:
+            following = next((p for p in pages[at:] if p["body"] and not p.get("excluded")), None)
             if following is not None and (following["join"] not in ("block", "start") or following["header"]):
-                bad.append(page["scan"])
-        last = n
+                bad.append(pages[at]["scan"])
+        at += len(run)
     return bad
 
 
-def simulate(pages: list[dict], filename: str, sources: list[int]) -> str:
+def simulate(pages: list[dict], filename: str, sources: list[int], first: str = "", last: str = "") -> str:
     """Reproduce the string ProofreadPage builds for each <pages> run, for write-free previews."""
-    return simulate_raw([(n, "" if p.get("excluded") else (p["lead"] + p["body"] + p["tail"]).rstrip(), level_of(p), bool(p.get("excluded")))
-                         for p, n in zip(pages, sources)], filename)
+    rows = []
+    for i, (page, n) in enumerate(zip(pages, sources)):
+        text = (page["lead"] + page["body"] + page["tail"]).rstrip()
+        rows.append((n, "" if page.get("excluded") else section_of(text, first if i == 0 else "", last if i == len(pages) - 1 else ""),
+                     level_of(page), bool(page.get("excluded"))))
+    return simulate_raw(rows, filename)
+
+
+def section_of(text: str, first: str = "", last: str = "") -> str:
+    """The part of a stored page that fromsection/tosection leaves in; the tags themselves are invisible."""
+    if first:
+        at = text.find(f'<section begin="{first}" />')
+        if at < 0:
+            raise PublicationError(f"逐頁頁面冇分段「{first}」。")
+        text = text[at:]
+    if last:
+        at = text.find(f'<section end="{last}" />')
+        if at < 0:
+            raise PublicationError(f"逐頁頁面冇分段「{last}」。")
+        text = text[:at]
+    return re.sub(r'<section (?:begin|end)="[^"]*" />', "", text)
 
 
 def simulate_raw(rows: list[tuple[int, str, int, bool]], filename: str) -> str:
     """``rows`` are (scan page, transcluded text, quality level, excluded) in reading order."""
-    runs, last = [], None
-    for n, body, level, excluded in rows:
-        if last is None or n != last + 1:
-            runs.append("")
-        last = n
-        if excluded:
-            continue
-        if re.match(r"\{\||[:;#*]", body):
-            body = "\n" + body
-        if level:
-            runs[-1] += (f"<span>{{{{:MediaWiki:Proofreadpage_pagenum_template|page=Page:{filename}/{n}|num={n}"
+    out, at = [], 0
+    for numbers in runs_of([row[0] for row in rows]):
+        text, down = "", numbers[-1] < numbers[0]
+        for n, body, level, excluded in rows[at : at + len(numbers)]:
+            if excluded:
+                continue
+            if re.match(r"\{\||[:;#*]", body):
+                body = "\n" + body
+            if level and not down:
+                text += (f"<span>{{{{:MediaWiki:Proofreadpage_pagenum_template|page=Page:{filename}/{n}|num={n}"
                          f"|formatted={n}|quality={level}}}}}</span>")
-        runs[-1] += body
-    return "\n\n".join('<div class="prp-pages-output" lang="zh-Hant">\n' + run + "\n</div>" for run in runs if run)
+            text += body
+        at += len(numbers)
+        if text:
+            out.append('<div class="prp-pages-output" lang="zh-Hant">\n' + text + "\n</div>")
+    return "\n\n".join(out)
 
 
 def transcluded(stored: str) -> str:

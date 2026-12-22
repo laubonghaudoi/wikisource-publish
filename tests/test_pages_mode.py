@@ -14,8 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from publisher import pages_workflow as flow  # noqa: E402
 from publisher.models import PublicationError, digest, json_write  # noqa: E402
 from publisher.page_site import (contents, crop, embed, headings, images, index_text, pagelist, page_text,  # noqa: E402
-                                 parse_page, ranges, rebuild_main, same_page, seams, simulate)
-from publisher.page_split import PageSplitError, finish, split_book  # noqa: E402
+                                 parse_page, rebuild_main, runs_of, same_page, seams, simulate)
+from publisher.page_split import PageSplitError, finish, partition, reorder, split_book  # noqa: E402
 
 
 def cut(body, images=None, **kw):
@@ -94,6 +94,52 @@ class SplitTests(unittest.TestCase):
                 split_book(body, {})
 
 
+class PartitionTests(unittest.TestCase):
+    parts = [dict(name="卷首", scan=1, inside=False, opening=""), dict(name="下", scan=2, inside=True, opening="第二章丙")]
+
+    def test_mid_page_subpage_uses_sections(self):
+        result = split_book("<!-- scan 1 -->\n甲。\n\n乙<!-- scan 2 -->續。\n\n## 第二章\n\n丙。<!-- scan 3 -->\n\n丁。\n", {})
+        texts = partition(result, self.parts)
+        self.assertEqual(texts, ["甲。\n\n乙續。\n", "== 第二章 ==\n\n丙。\n\n丁。\n"])
+        page = result["pages"][1]
+        self.assertEqual(page["body"], '<section begin="卷首" />續。<section end="卷首" />\n\n<section begin="下" />\n== 第二章 ==\n\n丙。\n\n{{nop}}<section end="下" />')
+        first = simulate(result["pages"][:2], "書.pdf", [1, 2], "", "卷首")
+        second = simulate(result["pages"][1:], "書.pdf", [2, 3], "下", "")
+        self.assertNotIn("第二章", first)
+        self.assertNotIn("續。", second)
+        self.assertIn("</span>\n== 第二章 ==", second)
+        self.assertEqual(embed("書.pdf", [1, 2], (), "", "卷首"), '<pages index="書.pdf" from="1" to="2" tosection="卷首" />')
+        self.assertEqual(embed("書.pdf", [2], (), "下", "下"), '<pages index="書.pdf" from="2" to="2" onlysection="下" />')
+
+    def test_page_start_needs_no_section(self):
+        result = split_book("<!-- scan 1 -->\n甲。<!-- scan 2 -->\n\n## 第二章\n\n丙。\n", {})
+        texts = partition(result, [self.parts[0], dict(self.parts[1], inside=False)])
+        self.assertEqual(texts, ["甲。\n", "== 第二章 ==\n\n丙。\n"])
+        self.assertNotIn("section", result["pages"][1]["body"])
+
+    def test_unclear_start_is_refused(self):
+        body = "<!-- scan 1 -->\n甲。<!-- scan 2 -->乙。\n\n丙丙。\n\n丙丙。\n"
+        with self.assertRaises(PageSplitError):
+            partition(split_book(body, {}), [self.parts[0], dict(self.parts[1], opening="丙丙")])
+
+
+class ReversedTests(unittest.TestCase):
+    def test_book_bound_from_both_ends(self):
+        body = "<!-- scan 1 -->\n甲。<!-- scan 2 -->\n\ntwo ends.<!-- scan 3 -->\n\nEnglish one"
+        order = [1, 3, 2]
+        result = split_book(reorder(body, order, {"2": " "}), {}, order=order)
+        self.assertEqual([p["scan"] for p in result["pages"]], order)
+        self.assertEqual([p["join"] for p in result["pages"]], ["start", "block", "space"])
+        self.assertEqual(result["pages"][1]["body"] + result["pages"][1]["tail"], "English one&#32;")
+        self.assertEqual(embed("書.pdf", order), '<pages index="書.pdf" from="1" to="1" />\n\n<div class="prp-pages-output" lang="zh-Hant">\n{{Page:書.pdf/3}}{{Page:書.pdf/2}}\n</div>')
+        text = simulate(result["pages"], "書.pdf", order)
+        self.assertIn("English one&#32;two ends.", text)
+        self.assertEqual(seams(result["pages"], order), [])
+        for bad in ([1, 2], [1, 2, 2]):
+            with self.assertRaises(PageSplitError):
+                reorder(body, bad, {})
+
+
 class SiteTests(unittest.TestCase):
     page = dict(scan=1, header="", lead="", body="甲", tail="", footer="")
 
@@ -107,10 +153,10 @@ class SiteTests(unittest.TestCase):
             page_text(self.page, "account@upload")
 
     def test_long_books_and_duplicate_scans(self):
-        self.assertEqual(ranges(list(range(1, 1203))), [(1, 1000), (1001, 1202)])
+        self.assertEqual([(r[0], r[-1]) for r in runs_of(list(range(1, 1203)))], [(1, 1000), (1001, 1202)])
         self.assertEqual(embed("書.pdf", [1, 2, 3], [2]), '<pages index="書.pdf" from="1" to="3" exclude="2" />')
-        self.assertEqual(embed("書.pdf", [1, 3, 2], [2]),
-                         '<pages index="書.pdf" from="1" to="1" />\n\n<pages index="書.pdf" from="3" to="3" />')
+        self.assertEqual(embed("書.pdf", [1, 4, 2], [2]),
+                         '<pages index="書.pdf" from="1" to="1" />\n\n<pages index="書.pdf" from="4" to="4" />')
         hidden = dict(self.page, body="重出", excluded=True)
         self.assertNotIn("重出", simulate([self.page, hidden], "書.pdf", [1, 2]))
 
@@ -118,7 +164,7 @@ class SiteTests(unittest.TestCase):
         pages = cut("<!-- scan 1 -->\n甲乙<!-- scan 2 -->丙丁<!-- scan 3 -->\n\n戊\n")
         self.assertEqual(seams(pages, [1, 3, 2]), [2])
         self.assertEqual(seams(pages, [1, 2, 3]), [])
-        self.assertEqual(simulate(pages, "書.pdf", [1, 3, 2]).count("prp-pages-output"), 3)
+        self.assertEqual(simulate(pages, "書.pdf", [1, 3, 2]).count("prp-pages-output"), 2)
         pages = cut("<!-- scan 1 -->\n甲。<!-- scan 2 --><!-- scan 3 -->\n\n乙\n")
         pages[1].update(body="重出", excluded=True)
         self.assertEqual(seams(pages, [1, 3, 2]), [])
@@ -132,7 +178,8 @@ class SiteTests(unittest.TestCase):
             crop("書.pdf", 5, [300, 50, 100, 250], [500, 700], "", 400, 900)
 
     def test_reordered_source_pages(self):
-        self.assertEqual(ranges([1, 3, 4, 5, 2]), [(1, 1), (3, 5), (2, 2)])
+        self.assertEqual(runs_of([1, 3, 4, 5, 2]), [[1], [3, 4, 5], [2]])
+        self.assertEqual(runs_of([1, 2, 3, 6, 5, 4]), [[1, 2, 3], [6, 5, 4]])
 
     def test_pagelist_follows_source_order(self):
         folio = {"pages": {"2": {"folio": 1}, "3": {"folio": 2}, "4": {"folio": None}}}
@@ -149,6 +196,7 @@ class SiteTests(unittest.TestCase):
         self.assertEqual([h[1] for h in headings("== 甲 ==\n\n=== 乙 ===\n\n== 甲 ==\n")], ["甲", "乙", "甲_2"])
         self.assertEqual([h[1] for h in headings("== 一　總則 ==\n\n== 一 總則 ==\n")], ["一　總則", "一 總則_2"])
         self.assertEqual(contents("== 甲 ==\n"), "")
+        self.assertIn("\n* [[#乙|乙]]\n* [[#甲|甲]]\n** [[#丙|丙]]\n", contents("=== 乙 ===\n\n== 甲 ==\n\n=== 丙 ===\n"))
         self.assertIn("flow-root}}\n* [[#甲|甲]]\n** [[#乙|乙]]\n{{", contents("== 甲 ==\n\n=== 乙 ===\n"))
 
     live = ("{{header\n | title = 書\n | notes = 見{{tl|x}}。\n}}\n\n[[File:書.pdf|thumb|書原文掃描]]\n\n甲。\n\n== 題 ==\n\n乙。\n\n"
@@ -301,12 +349,14 @@ class PublishTests(unittest.TestCase):
 
     def write_job(self, **change):
         pages = [dict(SiteTests.page, scan=i + 1, body=x) for i, x in enumerate("甲乙")]
-        names = {"index.wiki": "索引", "main.wiki": "主頁", "whole.wiki": "甲乙", "previous-main.wiki": "舊"}
+        names = {"index.wiki": "索引", "main-00.wiki": "主頁", "whole-00.wiki": "甲乙", "previous-00.wiki": "舊"}
         names |= {f"pages/{n:04d}.wiki": page_text(p, "帳號") for n, p in enumerate(pages, 1)}
         for name, text in names.items():
             (self.work / name).parent.mkdir(exist_ok=True)
             (self.work / name).write_text(text, encoding="utf-8")
-        self.job = dict(title="書", filename="書.pdf", commons_sha1="s", sources=[1, 2], pages=pages, base_revision=5, blockers=[],
+        self.job = dict(title="書", filename="書.pdf", commons_sha1="s", sources=[1, 2], pages=pages, blockers=[],
+                        mains=[dict(title="書", file="main-00.wiki", whole="whole-00.wiki", previous="previous-00.wiki", begin=0, end=2,
+                                    first="", last="", base_revision=5, contents="")],
                         account="某用戶", prepared_utc="2026-12-21T00:00:00.000+00:00", watched=["User talk:某用戶", "Talk:書"], excluded=[], index_revision=7,
                         files={n: digest(self.work / n) for n in names}) | change
         self.job["seal"] = flow._seal(self.job)
@@ -526,7 +576,7 @@ class PublishTests(unittest.TestCase):
         with self.assertRaises(PublicationError):
             self.run_stage(FakeWiki(), "index")
         self.write_job()
-        (self.work / "main.wiki").write_text("改過", encoding="utf-8")
+        (self.work / "main-00.wiki").write_text("改過", encoding="utf-8")
         with self.assertRaises(PublicationError):
             self.run_stage(FakeWiki(), "index")
         self.write_job()
@@ -534,7 +584,7 @@ class PublishTests(unittest.TestCase):
             json_write(self.work / flow.JOB, self.job | {key: value})
             with self.assertRaises(PublicationError):
                 self.run_stage(FakeWiki(), "index")
-        self.write_job(files={k: v for k, v in self.job["files"].items() if k != "main.wiki"})
+        self.write_job(files={k: v for k, v in self.job["files"].items() if k != "main-00.wiki"})
         with self.assertRaises(PublicationError):
             self.run_stage(FakeWiki(), "index")
 
@@ -548,6 +598,21 @@ class PublishTests(unittest.TestCase):
         site = Parser(pages=wiki.pages)
         with mock.patch.object(flow, "_login", return_value=(FakeCommons(), site)):
             return flow.verify(SimpleNamespace(workdir=str(self.work), credentials=None))
+
+    def test_subpages_are_replaced_before_the_root(self):
+        extra = {f"{n}-01.wiki": x for n, x in (("main", "分頁"), ("whole", "乙"), ("previous", "舊分頁"))}
+        for name, text in extra.items():
+            (self.work / name).write_text(text, encoding="utf-8")
+        root = self.job["mains"][0]
+        sub = root | dict(title="書/下", file="main-01.wiki", whole="whole-01.wiki", previous="previous-01.wiki", begin=1, base_revision=6)
+        self.job["mains"], self.job["files"] = [root, sub], self.job["files"] | {n: digest(self.work / n) for n in extra}
+        self.job["seal"] = flow._seal(self.job)
+        json_write(self.work / flow.JOB, self.job)
+        wiki = FakeWiki(pages={"Index:書.pdf": "索引"})
+        self.run_stage(wiki, "pages")
+        self.run_stage(wiki, "main")
+        self.assertEqual([(e["title"], e["base"]) for e in wiki.edits[-2:]], [("書/下", 6), ("書", 5)])
+        self.assertEqual(self.run_stage(wiki, "main")["mains"], [])
 
     def test_verify_checks_the_whole_text_even_after_others_edit(self):
         wiki = FakeWiki(pages={"Index:書.pdf": "索引"})

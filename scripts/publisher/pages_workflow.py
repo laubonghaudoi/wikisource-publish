@@ -1,6 +1,7 @@
 """Prepare, publish and verify a page-by-page edition of a book already in the main namespace."""
 from __future__ import annotations
 
+import calendar
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -70,6 +71,20 @@ def paced(account: str, gap: float):
             yield stamp
         finally:
             stamp()
+
+
+def wait_for_account(wiki, account: str, gap: float, tries: int = 3) -> None:
+    """Count edits made by other programs or by hand on the same account; stop if one is still running."""
+    for _ in range(tries):
+        rows = wiki.request({"action": "query", "list": "usercontribs", "ucuser": account, "uclimit": 1,
+                             "ucprop": "timestamp"})["query"]["usercontribs"]
+        if not rows:
+            return
+        wait = calendar.timegm(time.strptime(rows[0]["timestamp"], "%Y-%m-%dT%H:%M:%SZ")) + gap - time.time()
+        if wait <= 0:
+            return
+        time.sleep(min(wait, gap))
+    raise PublicationError("同一帳號有另一個程式寫緊，停低免得太密。")
 
 
 def _library(root: Path, record: str) -> Path:
@@ -509,6 +524,7 @@ def publish(args) -> dict:
 
     def write(title, text, summary, check=None, **options):
         with paced(user, gap) as stamp:
+            wait_for_account(wiki, user, gap)
             guard()
             if check:
                 check()

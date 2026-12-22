@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -148,7 +149,7 @@ class SiteTests(unittest.TestCase):
         self.assertEqual([h[1] for h in headings("== 甲 ==\n\n=== 乙 ===\n\n== 甲 ==\n")], ["甲", "乙", "甲_2"])
         self.assertEqual([h[1] for h in headings("== 一　總則 ==\n\n== 一 總則 ==\n")], ["一　總則", "一 總則_2"])
         self.assertEqual(contents("== 甲 ==\n"), "")
-        self.assertIn("/s}}\n* [[#甲|甲]]\n** [[#乙|乙]]\n{{", contents("== 甲 ==\n\n=== 乙 ===\n"))
+        self.assertIn("flow-root}}\n* [[#甲|甲]]\n** [[#乙|乙]]\n{{", contents("== 甲 ==\n\n=== 乙 ===\n"))
 
     live = ("{{header\n | title = 書\n | notes = 見{{tl|x}}。\n}}\n\n[[File:書.pdf|thumb|書原文掃描]]\n\n甲。\n\n== 題 ==\n\n乙。\n\n"
             "[[File:書.pdf|page=2|frameless|480px|alt=第2張原圖|第2張原圖]]\n\n本文\n{{PD-old}}\n\n[[Category:書]]")
@@ -158,7 +159,7 @@ class SiteTests(unittest.TestCase):
         result = rebuild_main(self.live, self.whole, "書.pdf", [1, 2], "書")
         self.assertEqual(result["differences"], [])
         self.assertTrue(result["robot_added"])
-        self.assertIn('}}\n{{robot made}}\n\n[[File:書.pdf|thumb|書原文掃描]]\n\n<pages index="書.pdf" from="1" to="2" />', result["text"])
+        self.assertIn('}}\n{{robot made}}\n\n[[File:書.pdf|thumb|書原文掃描]]\n\n本書文字嵌入自[[Index:書.pdf|逐頁校對頁]]，歡迎對照掃描修訂。\n\n<pages index="書.pdf" from="1" to="2" />', result["text"])
         self.assertTrue(result["text"].endswith("本文\n{{PD-old}}\n\n[[Category:書]]"))
         self.assertNotIn("甲。", result["text"])
         again = rebuild_main(self.live.replace("}}\n\n[[File", "}}\n{{Robot made}}\n\n[[File", 1), self.whole, "書.pdf", [1, 2], "書")
@@ -247,12 +248,15 @@ class FakeWiki:
         self.pages, self.bot, self.name, self.edits, self.talk = dict(pages or {}), bot, name, [], 1
         self.revs = {title: 7 for title in self.pages}
         self.gone = set()
+        self.others = []
         self.next = 100
 
     def request(self, params, post=False):
         if params.get("meta") == "userinfo":
             extra = ["bot"] if self.bot else []
             return {"query": {"userinfo": {"name": self.name, "groups": ["user", *extra], "rights": ["edit", *extra]}}}
+        if params.get("list") == "usercontribs":
+            return {"query": {"usercontribs": [{"timestamp": self.others.pop(0)}] if self.others else []}}
         if params.get("list") == "logevents":
             return {"query": {"logevents": [1] if params["letitle"] in self.gone else []}}
         rows = []
@@ -443,6 +447,19 @@ class PublishTests(unittest.TestCase):
             self.run_stage(wiki, "pages")
         self.assertEqual(wiki.edits, [])
         self.assertEqual(self.run_stage(wiki, "pages", recreate=["Page:書.pdf/1"])["written"], 2)
+
+    def test_edits_by_other_programs_on_the_account_count(self):
+        stamp = lambda s: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(s))  # noqa: E731
+        wiki = FakeWiki(pages={"Index:書.pdf": "索引"})
+        wiki.others = [stamp(990), stamp(990)]
+        self.run_stage(wiki, "pages", limit=1)
+        self.assertEqual(self.naps, [52])
+        self.clock[0] += 500
+        now = self.clock[0]
+        wiki.others = [stamp(now + 62 * i - 5) for i in range(4)]
+        with self.assertRaises(PublicationError):
+            self.run_stage(wiki, "pages")
+        self.assertEqual(len(wiki.edits), 1)
 
     def test_foreign_index_stops_pages(self):
         self.write_job(index_revision=None)

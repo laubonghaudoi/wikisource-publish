@@ -257,7 +257,7 @@ def contents(whole: str) -> str:
     if len(rows) < 2:
         return ""
     lines = "\n".join("*" * (level - 1) + f" [[#{target}|{label}]]" for level, target, label in rows)
-    return "{{Auxiliary Table of Contents/s}}\n" + lines + "\n{{Auxiliary Table of Contents/e}}"
+    return "{{Auxiliary Table of Contents/s|style=display:flow-root}}\n" + lines + "\n{{Auxiliary Table of Contents/e}}"
 
 
 def image_key(link: str) -> tuple[str, int | None]:
@@ -309,7 +309,9 @@ def rebuild_main(live: str, whole: str, filename: str, sources: list[int], title
         at = re.search(r"\{\{\s*(?:collection )?header\b", head, re.I).start()
         end = _template_end(head, at)
         head = head[:end] + "\n" + ROBOT + head[end:]
-    text = "\n\n".join(x for x in (head.rstrip(), contents(whole), embed(filename, sources, excluded), tail.strip()) if x)
+    # MobileFrontend lifts the first top-level paragraph above the images; without this line it takes the licence label.
+    pointer = f"本書文字嵌入自[[Index:{filename}|逐頁校對頁]]，歡迎對照掃描修訂。"
+    text = "\n\n".join(x for x in (head.rstrip(), pointer, contents(whole), embed(filename, sources, excluded), tail.strip()) if x)
     before, now, new = placed_images(known, title), placed_images(body, title), images(whole)
     attached = [row for row in now if row[0] == filename and row[1] and re.fullmatch(rf"第{row[1]}張原圖", row[2])
                 and row[:3] not in {x[:3] for x in before}]

@@ -280,6 +280,17 @@ class SiteTests(unittest.TestCase):
         again = rebuild_main(self.live.replace("}}\n\n[[File", "}}\n{{Robot made}}\n\n[[File", 1), self.whole, "書.pdf", [1, 2], "書")
         self.assertFalse(again["robot_added"])
 
+    def test_a_root_page_without_a_scan_box_gets_one(self):
+        box = "[[File:書.pdf|thumb|書原文掃描]]"
+        bare = self.live.replace(box + "\n\n", "")
+        result = rebuild_main(bare, self.whole, "書.pdf", [1, 2], "書")
+        self.assertEqual(result["differences"], [])
+        self.assertEqual(result["text"], rebuild_main(self.live, self.whole, "書.pdf", [1, 2], "書")["text"])
+        self.assertEqual(result["text"].count(box), 1)
+        self.assertNotIn(box, rebuild_main(bare, self.whole, "書.pdf", [1, 2], "書/下篇")["text"])
+        cover = self.live.replace(box, "[[File:書.pdf|page=1|frameless|240px|alt=書封面]]")
+        self.assertNotIn("原文掃描", rebuild_main(cover, self.whole, "書.pdf", [1, 2], "書")["text"])
+
     def changed(self, old, new):
         self.assertIn(old, self.live)
         return rebuild_main(self.live.replace(old, new, 1), self.whole, "書.pdf", [1, 2], "書")

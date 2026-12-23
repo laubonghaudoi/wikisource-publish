@@ -394,6 +394,10 @@ def rebuild_main(live: str, whole: str, filename: str, sources: list[int], title
         at = re.search(r"\{\{\s*(?:collection )?header\b", head, re.I).start()
         end = _template_end(head, at)
         head = head[:end] + "\n" + ROBOT + head[end:]
+    # Readers expect the scan at the top; a root page that only named it in the notes gets the usual box.
+    boxed = any(re.search(r"\|\s*thumb\b|封面\]\]", x[0]) for x in _FILE_RE.finditer(head))
+    if title and "/" not in title and not boxed:
+        head = f"{head.rstrip()}\n\n[[File:{filename}|thumb|{title}原文掃描]]"
     # MobileFrontend lifts the first top-level paragraph above the images; without this line it takes the licence label.
     pointer = f"本書文字嵌入自[[Index:{filename}|逐頁校對頁]]，歡迎對照掃描修訂。"
     text = "\n\n".join(x for x in (head.rstrip(), pointer, contents(whole), embedded or embed(filename, sources, excluded), tail.strip()) if x)

@@ -31,6 +31,7 @@ SLOW, FAST = 62, 6
 ADDED = "加圖:"
 JOB, JOURNAL = "pages-job.json", "pages-journal.jsonl"
 STAMPS = Path.home() / ".cache/wikisource-publish"
+HANDOVER = 1.0
 _NUMBER = re.compile(r'<span[^>]*><span class="pagenum.*?</span></span></span>', re.S)
 
 
@@ -72,6 +73,10 @@ def paced(account: str, gap: float):
             yield stamp
         finally:
             stamp()
+            # Without a pause the same process takes the lock back before a waiting one wakes up.
+            fcntl.flock(stream, fcntl.LOCK_UN)
+            if HANDOVER:
+                time.sleep(HANDOVER)
 
 
 def wait_for_account(wiki, account: str, gap: float, tries: int = 3) -> None:

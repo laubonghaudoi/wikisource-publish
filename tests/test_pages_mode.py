@@ -491,6 +491,9 @@ class FakeCommons:
 
 class PublishTests(unittest.TestCase):
     def setUp(self):
+        quick = mock.patch.object(flow, "HANDOVER", 0)
+        quick.start()
+        self.addCleanup(quick.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.work = Path(self.tmp.name)
         self.clock = [1000.0]
@@ -697,6 +700,20 @@ class PublishTests(unittest.TestCase):
                 written = [f.read_text() for f in (self.work / "stamps").glob("write-*")]
         self.assertEqual(written, ["500.0"])
         self.assertEqual(self.run_stage(wiki, "pages", limit=1, gap=float("nan"))["gap"], flow.SLOW)
+
+    def test_lock_is_free_before_the_same_writer_can_ask_again(self):
+        free = []
+
+        def pause(seconds):
+            stream = next((self.work / "stamps").glob("write-*")).open("a+")
+            with stream:
+                flow.fcntl.flock(stream, flow.fcntl.LOCK_EX | flow.fcntl.LOCK_NB)
+            free.append(seconds)
+        with mock.patch.object(flow, "STAMPS", self.work / "stamps"), mock.patch.object(flow, "HANDOVER", 1), \
+                mock.patch.object(flow.time, "sleep", pause):
+            with flow.paced("某用戶", 62):
+                pass
+        self.assertEqual(free, [1])
 
     def test_half_written_journal_line_is_ignored(self):
         wiki = FakeWiki(pages={"Index:書.pdf": "索引"})

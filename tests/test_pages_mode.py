@@ -504,6 +504,7 @@ class NoteMarkTests(unittest.TestCase):
         from publisher.page_site import differences
         self.assertEqual(differences("==甲乙==\n\n文字", "== 甲乙 ==\n\n文字"), [])
         self.assertTrue(differences("==甲乙==\n\n文字", "=== 甲乙 ===\n\n文字"))
+        self.assertEqual(differences("Etats-Unis; d'Am", "Etats&#45;Unis&#59; d&#39;Am"), [])
 
 
 class PublishTests(unittest.TestCase):

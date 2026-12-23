@@ -489,6 +489,23 @@ class FakeCommons:
         return self.info
 
 
+class NoteMarkTests(unittest.TestCase):
+    def test_marks_between_notes_go_after_the_run(self):
+        from publisher.pages_workflow import note_marks_last
+        body = "文[^1]字[^2]\n<!-- scan 3 -->\n\n[^1]: 甲<!-- scan 4 -->\n[^2]: 乙\n\n## 下章\n"
+        self.assertEqual(note_marks_last(body), "文[^1]字[^2]\n<!-- scan 3 -->\n\n[^1]: 甲\n[^2]: 乙\n\n<!-- scan 4 -->\n\n## 下章\n")
+        self.assertEqual(note_marks_last("[^1]: 甲<!-- scan 4 -->\n\n文"), "[^1]: 甲\n\n<!-- scan 4 -->\n\n文")
+
+    def test_notes_follow_the_order_they_are_cited(self):
+        from publisher.pages_workflow import note_marks_last
+        self.assertEqual(note_marks_last("文[^b]字[^a]\n\n[^a]: 甲\n[^b]: 乙\n\n文"), "文[^b]字[^a]\n\n[^b]: 乙\n[^a]: 甲\n\n文")
+
+    def test_spaces_in_heading_marks_are_not_a_difference(self):
+        from publisher.page_site import differences
+        self.assertEqual(differences("==甲乙==\n\n文字", "== 甲乙 ==\n\n文字"), [])
+        self.assertTrue(differences("==甲乙==\n\n文字", "=== 甲乙 ===\n\n文字"))
+
+
 class PublishTests(unittest.TestCase):
     def setUp(self):
         quick = mock.patch.object(flow, "HANDOVER", 0)

@@ -455,6 +455,26 @@ def _collect(rows: list[dict], key: str) -> list:
     return [x for row in rows for x in row[key]]
 
 
+_NOTE = r"\[\^[^\]\s]+\]:[^\n]*"
+
+
+def note_marks_last(body: str) -> str:
+    """Move page marks inside a run of note definitions to their own line after the run.
+
+    Notes printed at the end of a chapter are shown where they are cited, so a page that breaks
+    between two of them has no text of its own on the main page.
+    """
+    cited = {m[1]: m.start() for m in reversed(list(re.finditer(r"\[\^([^\]\s]+)\](?!:)", body)))}
+
+    def move(m):
+        marks = re.findall(r"<!-- scan \d+ -->", m[0])
+        notes = [x for x in re.sub(r"<!-- scan \d+ -->", "", m[0]).split("\n") if x.strip()]
+        # The wiki numbers notes in the order they are cited, whatever number the book prints.
+        notes.sort(key=lambda x: cited.get(re.match(r"\[\^([^\]\s]+)\]", x)[1], len(body)))
+        return "\n".join(notes) + ("\n\n" + "".join(marks) if marks else "")
+    return re.sub(rf"(?m)^{_NOTE}(?:\n+{_NOTE})*", move, body)
+
+
 def prepare(args) -> dict:
     import yaml
     root, work = Path(args.library).resolve(), Path(args.workdir).resolve()
@@ -482,6 +502,7 @@ def prepare(args) -> dict:
     accepted = {k for k, v in decided.get("已核", {}).items() if str(v or "").strip()}
     source = _main_text(folder, record)
     _, body = load_markdown(source)
+    body = note_marks_last(body)
     title, filename = row["文庫主頁"], row["共享資源檔"]
     parts = _parts(row)
     mapping, facsimiles = {}, []
@@ -534,6 +555,7 @@ def prepare(args) -> dict:
     earlier = [None] * len(parts)
     if args.previous_text:
         _, old_body = load_markdown(Path(args.previous_text))
+        old_body = note_marks_last(old_body)
         earlier = partition(split_book(arrange_old(old_body), mapping, drop_images=[x for x in drop if x in old_body], order=order), parts)
     mains, rebuilt, used = [], [], set()
     captions, home = {}, {}

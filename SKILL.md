@@ -21,7 +21,37 @@ description: 按原 PDF 逐頁核對完整校對稿，將全冊文字、圖片�
 
 ## 逐頁轉錄
 
-AI 輔助轉錄嘅書，文字以 `Page:` 逐張頁面為準，主頁逐張用 `{{Page:…}}` 直接嵌入（工具自動寫，連掃描頁碼）。唔用 `<pages>`：內文標題唔會入維基目錄，側欄會空晒；亦唔用 `{{transclude pages}}`：會合併單個換行、整爛 wiki 表格，超過約 250 張仲會出 Lua 錯誤。主頁唔使另做章節框，`verify` 會核對側欄目錄同正文標題一致。主頁開頭一定要有連去原 PDF 嘅書影框或者封面圖。逐頁一律標 1 級「未校對」，真正空白嘅張先標 0 級；主頁一律有 `{{robot made}}`，只由人工校對者移除。
+AI 輔助轉錄嘅書，文字以 `Page:` 逐張頁面為準，主頁嵌入各張。逐頁一律標 1 級「未校對」，真正空白嘅張先標 0 級；主頁一律有 `{{robot made}}`，只由人工校對者移除。
+
+### 主頁版面硬性要求
+
+以下每項都係用戶或者管理員指正過嘅錯，工具寫入前自動核對（`publisher/main_layout.py`），唔合規就唔寫。唔好繞過，亦唔好人手改返舊做法。範本：[國賊孫文](https://zh.wikisource.org/wiki/國賊孫文)。
+
+1. **目錄用左邊欄嘅 sticky 目錄**，由正文標題自動生成。唔准加 `{{Auxiliary Table of Contents}}` 綠色章節框，亦唔准自己砌章節清單。只有拆咗子頁嘅根頁可以有 `== 目錄 ==` 連去各子頁。
+2. **唔准用 `<pages>`**：入面嘅標題唔會登記做章節，左邊欄會空晒。
+3. **嵌入方法**：逐張 `{{Page:…}}` 直接嵌入一定得。`{{transclude pages}}` 只限冇 wiki 表格（`{|`）、清單同點線目次，而且唔過 240 張嘅書：佢會合併單個換行、整爛表格，太多張仲會出 Lua 錯誤。工具會自動揀，並同官方嵌入法對照表、行、格同清單數目。
+4. **開頭右邊要有連去原 PDF 嘅縮圖**：`[[File:原檔.pdf|thumb|書名原文掃描]]`，擺喺 `{{robot made}}` 之後。封面唔喺第 1 張就用 `page=` 指返。
+5. **頁首唔好顯示一長串檔名**：寫「底本見[[:File:X.pdf|原書掃描]]，逐頁校對見[[Index:X.pdf|索引頁]]」。
+6. 寫完要用瀏覽器睇：左邊欄目錄有晒章節、捲頁會跟住郁，縮圖載入到，撳落去係原書掃描。淨係 API 通過唔算完成。
+
+`preview` 同 `verify` 會核對左邊欄目錄同正文標題數目一致。同一個錯發現咗，已經發佈嘅書同排緊隊嘅書都要一齊改。
+
+### 新書
+
+未發佈過嘅書用 `scripts/wikisource_newbook.py`，一個工作目錄一本書，格式見 [新書逐頁發佈](references/metadata-and-api.md#新書逐頁發佈)：
+
+```bash
+python3 <skill>/scripts/wikisource_newbook.py <工作目錄> check    # 本機轉換，睇有冇問題
+python3 <skill>/scripts/wikisource_newbook.py <工作目錄> mock     # 唔登入，試拼全書
+python3 <skill>/scripts/wikisource_newbook.py <工作目錄> upload   # 共享資源未有原檔先用
+python3 <skill>/scripts/wikisource_newbook.py <工作目錄> index
+python3 <skill>/scripts/wikisource_newbook.py <工作目錄> pages    # 可以續跑；已有他人內容嘅頁唔會覆蓋
+python3 <skill>/scripts/wikisource_newbook.py <工作目錄> preview  # 唔寫入；「全文相符 True」先可以寫主頁
+python3 <skill>/scripts/wikisource_newbook.py <工作目錄> main
+python3 <skill>/scripts/wikisource_newbook.py <工作目錄> verify
+```
+
+### 舊書搬遷
 
 已經直接貼喺主頁嘅舊書，用 `scripts/wikisource_pages.py` 搬：
 
@@ -86,6 +116,8 @@ python3 <skill>/scripts/configure_credentials.py
 
 ## 準備書目及來源
 
+**下面呢套 `wikisource_publish.py` 會將全文直接寫入主頁，只限全本人手校對嘅書**，`publish` 要加 `--human-proofread` 先會寫。AI 輔助轉錄嘅書用[逐頁轉錄](#逐頁轉錄)。`audit` 同 `prepare` 照用嚟做全冊核對。
+
 1. 讀 Markdown metadata、標題、圖片引用及原 PDF，查目標頁現況。自動沿相對路徑收集圖片，唔要求用戶逐張提供。
 2. Commons 連結可用正式 File 頁或原檔下載網址；本地 PDF 按 SHA-1 查重。核實來源、作者、出版年、版權模板。書目前言日期不直接當作出版日期，唔盲抄其他書嘅作者、卒年或授權模板。
 3. 由代理整理內部 `metadata.json`（單頁、實質根頁或語義子頁欄位見 [references/metadata-and-api.md](references/metadata-and-api.md)），用戶正常只需要交書稿同 PDF。必要資料若無法查明，問實際缺項，不虛構。
@@ -119,7 +151,7 @@ python3 <skill>/scripts/wikisource_publish.py prepare \
 ## 發佈及完成
 
 ```bash
-python3 <skill>/scripts/wikisource_publish.py publish --workdir /absolute/work
+python3 <skill>/scripts/wikisource_publish.py publish --human-proofread --workdir /absolute/work
 # 用戶已授權更新既有同名頁時，加 --update-existing。
 python3 <skill>/scripts/wikisource_publish.py verify --workdir /absolute/work
 ```
@@ -128,7 +160,7 @@ python3 <skill>/scripts/wikisource_publish.py verify --workdir /absolute/work
 
 成功提交後仍須完成瀏覽器驗收：
 
-1. 打開正式頁面（若為根頁＋子頁套組，須逐一查驗根頁與各子頁），確認全文、PDF來源、圖片、章節、`== 目錄 ==` 連結及 `previous`/`next` 導覽皆可讀無死鏈；觀察圖片完成載入，必要時捲至各圖觸發 lazy loading。
+1. 打開正式頁面（若為根頁＋子頁套組，須逐一查驗根頁與各子頁），確認全文、PDF 縮圖、左邊欄 sticky 目錄、圖片、章節、`== 目錄 ==` 連結及 `previous`/`next` 導覽皆可讀無死鏈；觀察圖片完成載入，必要時捲至各圖觸發 lazy loading。
 2. 逐張圖片核來源、尺寸及插入次序。獨立圖片檔案核原檔 SHA-1；PDF 整頁重用則核映射及原 PDF 雜湊、掃描頁號、實際頁面 render 同瀏覽器載入，唔要求生成縮圖與本地 PNG 雜湊一致。檢查代表性原方向、旋轉圖嘅實際顯示。缺圖及載入失敗數必須為零。
 3. 所有表格通過格內容／合併關係比對；視覺檢查合併格表、寬表及長表首尾，確保無錯位、截斷或未解析原始碼。寬表可以局部橫向捲動，但內容不能被隱藏。
 4. 將真實瀏覽器觀察另存 `browser-qa.json`，記錄所驗版本、圖片／表格結果及截圖位置。只有 API 與瀏覽器驗收均通過，才把 job 標為 complete。

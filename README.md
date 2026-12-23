@@ -34,11 +34,13 @@ python3 wikisource-publish/scripts/configure_credentials.py
 ```text
 scripts/
 ├── wikisource_publish.py       # Thin CLI & backwards-compatible facade (prepare / publish / verify)
-├── wikisource_pages.py         # Move a published book to Index:/Page: + <pages> (prepare / publish / verify)
+├── wikisource_newbook.py       # New books: Index: -> Page: -> main page with sidebar contents and scan thumbnail
+├── wikisource_pages.py         # Move a published book to Index:/Page: + direct transclusion (prepare / publish / verify)
 ├── configure_credentials.py    # Interactive 0600 Wikimedia BotPassword setup
 ├── md_wikitext.py              # Lossless Markdown/HTML DOM -> Wikisource wikitext & table signatures
 ├── mediawiki_client.py         # Safe MediaWiki Action API client (CSRF, conflict guards, chunked upload)
 └── publisher/
+    ├── main_layout.py          # Main-page layout rules, enforced before every new-book write
     ├── models.py               # Errors, streaming hashes, atomic JSON IO, escaping & credentials
     ├── metadata.py             # Page/subpage validation, {{header}} / {{Collection header}}, TOC & descriptions
     ├── media.py                # Commons PDF lookup, reviewed PDF-page-map & verified image uploads

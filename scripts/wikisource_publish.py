@@ -155,6 +155,11 @@ def main() -> int:
         action="store_true",
         help="Use only when the user authorized updating this existing title.",
     )
+    pub.add_argument(
+        "--human-proofread",
+        action="store_true",
+        help="State that a person proofread the whole text; AI-assisted books go through wikisource_newbook.py instead.",
+    )
     pub.set_defaults(func=publish)
 
     ver = subs.add_parser("verify", help="Re-read the live article and verify content, tables, PDF and images.")
@@ -162,6 +167,14 @@ def main() -> int:
     ver.set_defaults(func=verify)
 
     args = parser.parse_args()
+    if args.command == "publish" and not args.human_proofread:
+        emit(
+            "stopped",
+            error="呢個指令會將全書文字直接貼入主頁。AI 輔助轉錄嘅書要逐張存入 Page:，新書用 wikisource_newbook.py，"
+            "舊書用 wikisource_pages.py。真係全本人手校對嘅先加 --human-proofread。",
+            error_type="DirectTextRefused",
+        )
+        return 1
     try:
         args.func(args)
     except (UploadWarning, AmbiguousWriteError) as exc:

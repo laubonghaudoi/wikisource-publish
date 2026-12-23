@@ -153,7 +153,7 @@ class PublisherModulesTests(unittest.TestCase):
             cli._workflow,
             "publish",
             side_effect=AmbiguousWriteError("timeout", checkpoint={"offset": 100}),
-        ), patch.object(sys, "argv", ["wikisource_publish.py", "publish", "--workdir", str(work)]), redirect_stdout(buf):
+        ), patch.object(sys, "argv", ["wikisource_publish.py", "publish", "--human-proofread", "--workdir", str(work)]), redirect_stdout(buf):
             rc = cli.main()
         self.assertEqual(rc, 1)
         interruption = json.loads((work / "write-interruption.json").read_text(encoding="utf-8"))

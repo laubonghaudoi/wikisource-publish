@@ -88,6 +88,15 @@ class Builder(unittest.TestCase):
         self.assertIn("版面唔合規", str(stop.exception))
 
 
+class OtherEditors(unittest.TestCase):
+    def test_line_breaks_by_someone_else_are_kept_but_changed_words_are_not_waved_through(self):
+        ours = "<noinclude>x</noinclude>巡橅東峰汪公巡按龍洲李公"
+        self.assertTrue(book.layout_only_edit(ours, ours.replace("巡按", "\n\n巡按"), "別人", "我"))
+        self.assertFalse(book.layout_only_edit(ours, ours.replace("橅", "撫"), "別人", "我"))
+        self.assertFalse(book.layout_only_edit(ours, ours.replace("巡按", "\n巡按"), "我", "我"))
+        self.assertFalse(book.layout_only_edit(ours, ours.replace("巡按", "\n巡按"), None, "我"))
+
+
 class OldCommand(unittest.TestCase):
     def test_pasting_the_whole_text_needs_a_human_proofread_statement(self):
         out = io.StringIO()

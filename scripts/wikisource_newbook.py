@@ -361,17 +361,25 @@ def cmd_mock(b):
     if want not in got: print(diff(want, got))
 
 
+def layout_only_edit(expected, actual, editor, user):
+    """其他編者改過嘅頁：字、標記逐個相同，只係空白同分行唔同，就保留人哋嘅修訂，唔當出錯。"""
+    squeeze = lambda z: re.sub(r'\s+', '', z)
+    return bool(editor) and editor != user and squeeze(expected) == squeeze(actual)
+
+
 def cmd_verify(b):
-    c, w = clients(); user = w.request({'action': 'query', 'meta': 'userinfo'})['query']['userinfo']['name']; P = pages(b); bad = []; rev = {}
+    c, w = clients(); user = w.request({'action': 'query', 'meta': 'userinfo'})['query']['userinfo']['name']; P = pages(b); bad = []; rev = {}; kept = []
     name = {'Page:%s/%d' % loc(b, n): n for n, _, _ in P}
     for i in range(0, len(P), 40):
-        q = w.request({'action': 'query', 'titles': '|'.join('Page:%s/%d' % loc(b, n) for n, _, _ in P[i:i + 40]), 'prop': 'revisions', 'rvprop': 'content|ids', 'rvslots': 'main'}, post=True)
+        q = w.request({'action': 'query', 'titles': '|'.join('Page:%s/%d' % loc(b, n) for n, _, _ in P[i:i + 40]), 'prop': 'revisions', 'rvprop': 'content|ids|user', 'rvslots': 'main'}, post=True)
         for p in w._pages(q):
-            n = name[p['title']]; rev[n] = None if 'missing' in p else (p['revisions'][0]['revid'], p['revisions'][0]['slots']['main'].get('content', p['revisions'][0]['slots']['main'].get('*')))
+            n = name[p['title']]; rev[n] = None if 'missing' in p else (p['revisions'][0]['revid'], p['revisions'][0]['slots']['main'].get('content', p['revisions'][0]['slots']['main'].get('*')), p['revisions'][0].get('user'))
     for n, cont, t in P:
         exp = full_page(n, cont, t, b, user)[0]
         if not rev.get(n): bad.append((n, '未建'))
-        elif rev[n][1].rstrip('\n') != exp: bad.append((n, '內容唔同'))
+        elif rev[n][1].rstrip('\n') != exp:
+            if layout_only_edit(exp, rev[n][1], rev[n][2], user): kept.append({'page': n, 'revision': rev[n][0]})
+            else: bad.append((n, '內容唔同' if rev[n][2] == user else '其他編者改過內容，要對圖核實，唔好覆蓋'))
     R = []
     for x in parts(b):
         d = w.request({'action': 'parse', 'page': x['title'], 'prop': 'text|revid|categories|links|images', 'disableeditsection': 1, 'disabletoc': 1, 'variant': 'zh'})['parse']
@@ -381,7 +389,7 @@ def cmd_verify(b):
         lay = layout_problems(w.page(x['title'])['content'], s, n)
         R.append({'title': x['title'], 'layout_problems': lay, 'toc_sections': [s, n], 'revision': d['revid'], 'text_equal': eq, 'characters': len(want), 'diff': [] if eq else diff(want, body), 'tables': h.count('<table'), 'red_links': [l['title'] for l in d['links'] if not l.get('exists', 'exists' in l) and not l['title'].startswith('File:')], 'categories': [y.get('category', y.get('*')) for y in d['categories']]})
     r0 = R[0]
-    rep = {'checked_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'title': b['title'], 'revision': r0['revision'], 'pages': len(P), 'page_problems': bad, 'toc_sections': [y['toc_sections'] for y in R], 'layout_problems': sorted({z for y in R for z in y['layout_problems']}), 'text_equal': all(y['text_equal'] and not y['layout_problems'] for y in R), 'characters': sum(y['characters'] for y in R), 'diff': [z for y in R for z in y['diff']], 'tables': sum(y['tables'] for y in R), 'red_links': sorted({z for y in R for z in y['red_links']}), 'categories': r0['categories'], 'page_revisions': {n: v[0] for n, v in rev.items() if v}}
+    rep = {'checked_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'title': b['title'], 'revision': r0['revision'], 'pages': len(P), 'page_problems': bad, 'layout_edits_by_others': kept, 'toc_sections': [y['toc_sections'] for y in R], 'layout_problems': sorted({z for y in R for z in y['layout_problems']}), 'text_equal': all(y['text_equal'] and not y['layout_problems'] for y in R), 'characters': sum(y['characters'] for y in R), 'diff': [z for y in R for z in y['diff']], 'tables': sum(y['tables'] for y in R), 'red_links': sorted({z for y in R for z in y['red_links']}), 'categories': r0['categories'], 'page_revisions': {n: v[0] for n, v in rev.items() if v}}
     if len(R) > 1: rep['subpages'] = R[1:]
     (b['work'] / 'main.wiki').write_text(w.page(b['title'])['content'])
     com = {}

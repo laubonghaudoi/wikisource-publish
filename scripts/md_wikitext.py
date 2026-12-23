@@ -417,7 +417,7 @@ def _table_rows(table: Node) -> list[Node]:
                 if not isinstance(row, Node) or row.tag != "tr":
                     raise ConversionError(f"Unexpected table group child: {row!r}")
                 rows.append(row)
-        elif child.tag != "caption":
+        elif child.tag not in ("caption", "colgroup"):
             raise ConversionError(f"Unsupported table child <{child.tag}>")
     return rows
 
@@ -527,6 +527,60 @@ def _list_style(node: Node) -> str:
     if not _NONE_LIST_STYLE.fullmatch(value):
         raise ConversionError(f"Unsupported style on <{node.tag}>: {value!r}")
     return ' style="list-style-type:none"'
+
+
+_RAW_TAGS = {"table", "thead", "tbody", "tr", "td", "th", "div", "br"}
+_RAW_CSS = re.compile(r"(?:\s*(?:border(?:-(?:collapse|left|right|top|bottom))?|table-layout|width|min-width|max-width|height|text-align|vertical-align"
+                      r"|padding|margin|font-size|line-height|display|overflow-x|white-space)\s*:\s*[#\w.%,\s-]+;?)*\s*")
+
+
+def _drawn_table(node: Node) -> str:
+    """HTML of a chart drawn as a table: only plain layout tags, spans and measured CSS are let through.
+
+    The wiki drops row groups and column widths, so the widths go into an empty first row.
+    """
+    if node.tag in ("thead", "tbody"):
+        _attrs(node)
+        return "".join(_drawn_table(x) if isinstance(x, Node) else x.replace("\n", " ") for x in node.children)
+    if node.tag not in _RAW_TAGS:
+        raise ConversionError(f"Unsupported <{node.tag}> inside a drawn table")
+    _attrs(node, {"style"} | ({"rowspan", "colspan"} if node.tag in ("td", "th") else set()))
+    if not _RAW_CSS.fullmatch(node.attrs.get("style", "")) or not all(x.isdigit() for k, x in node.attrs.items() if k != "style"):
+        raise ConversionError(f"Unsupported style on <{node.tag}>: {node.attrs}")
+    opening = "<" + node.tag + "".join(f' {k}="{escape(v, quote=True)}"' for k, v in node.attrs.items())
+    if node.tag == "br":
+        return opening + " />"
+    children = _measured_rows(node) if node.tag == "table" else node.children
+    inner = "".join(_drawn_table(x) if isinstance(x, Node) else escape_wikitext(x).replace("\n", " ") for x in children)
+    return f"{opening}>{inner}</{node.tag}>"
+
+
+def _measured_rows(table: Node) -> list:
+    """Children of a drawn table with its column widths moved into an empty first row."""
+    group = next((x for x in table.children if isinstance(x, Node) and x.tag == "colgroup"), None)
+    if group is None:
+        return table.children
+    _attrs(group)
+    widths = [re.fullmatch(r"\s*width\s*:\s*([\d.]+(?:%|em|px))\s*;?\s*", x.attrs.get("style", "")) for x in group.children if isinstance(x, Node)]
+    if not all(widths):
+        raise ConversionError("Unsupported column widths in a drawn table")
+    rest = [x for x in table.children if x is not group]
+    first = next(iter(_table_rows(table)), None)
+    cells = [x for x in first.children if isinstance(x, Node)] if first else []
+    spans = [_span(x, "colspan") for x in cells]
+    if sum(spans) != len(widths) or len({re.sub(r"[\d.]", "", x[1]) for x in widths}) != 1:
+        cells, spans = [Node("td", {"style": "border:0;padding:0;height:0.6em"}) for _ in widths], [1] * len(widths)
+        rest = [Node("tr", {}, cells), *rest]
+    at = 0
+    for cell, span in zip(cells, spans):
+        part, at = widths[at:at + span], at + span
+        if span == 1:
+            size = part[0][1]
+        else:
+            size = f"{sum(float(re.sub('[^0-9.]', '', x[1])) for x in part):.6f}".rstrip("0").rstrip(".") + re.sub(r"[\d.]", "", part[0][1])
+        before = cell.attrs.get("style", "").strip().rstrip(";")
+        cell.attrs["style"] = (before + ";" if before else "") + f"width:{size}"
+    return rest
 
 
 def _class_attr(node: Node) -> str:
@@ -682,6 +736,8 @@ class _Converter:
 
     @staticmethod
     def _list_requires_html(node) -> bool:
+        if any(n.tag == "table" for n in _walk(node)):
+            return True
         # Wiki * / # syntax cannot express a non-1 start or return to the same
         # parent item after a nested list. Preserve that entire list as HTML.
         for descendant in _walk(node):
@@ -697,6 +753,23 @@ class _Converter:
                     elif seen_nested and (isinstance(child, Node) or child.strip(" \t\r\n\f\v")):
                         return True
         return False
+
+    def _list_table(self, node) -> str:
+        """A table inside a list item stays HTML, because wiki table markup cannot start there."""
+        if isinstance(node, str):
+            if node.strip():
+                raise ConversionError("Text outside a table cell")
+            return " " if node else ""
+        if node.tag in ("thead", "tbody"):
+            _attrs(node)
+            return "".join(self._list_table(x) for x in node.children)
+        if node.tag not in ("table", "tr", "th", "td"):
+            raise ConversionError(f"Unsupported <{node.tag}> in a list table")
+        _attrs(node, {"rowspan", "colspan"} if node.tag in ("th", "td") else set())
+        if not all(x.isdigit() for x in node.attrs.values()):
+            raise ConversionError(f"Unsupported span: {node.attrs}")
+        inner = self.inline(node.children) if node.tag in ("th", "td") else "".join(self._list_table(x) for x in node.children)
+        return "<" + node.tag + "".join(f' {k}="{v}"' for k, v in node.attrs.items()) + f">{inner}</{node.tag}>"
 
     def _html_list(self, node) -> str:
         _attrs(node, {"start", "style"} if node.tag == "ol" else {"style"})
@@ -721,6 +794,8 @@ class _Converter:
                 elif isinstance(child, Node) and child.tag == "p":
                     _attrs(child)
                     content.append("<p>" + self.inline(child.children) + "</p>")
+                elif isinstance(child, Node) and child.tag == "table":
+                    content.append(self._list_table(child))
                 else:
                     content.append(self.inline([child]))
             lines.append("<li>" + "".join(content) + "</li>")
@@ -794,6 +869,8 @@ class _Converter:
                 _attrs(node)
                 marks = "=" * int(tag[1])
                 result.append(marks + " " + self.inline(node.children) + " " + marks)
+            elif tag == "table" and "style" in node.attrs:
+                result.append('<div style="overflow-x:auto;max-width:100%;">' + _drawn_table(node) + "</div>")
             elif tag == "table":
                 result.append(self.table(node))
             elif tag in {"ul", "ol"}:

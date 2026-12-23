@@ -245,6 +245,10 @@ def differences(old: str, new: str, title: str = "", limit: int = 40, adopted: s
     """
     # Spaces inside heading marks are not shown to readers.
     old, new = (re.sub(r"(?m)^(={1,6})[ \t]*(\S.*?)[ \t]*\1[ \t]*$", r"\1 \2 \1", x) for x in (old, new))
+    # A trailing semicolon in a style, or extra blanks between tags, changes nothing on the page.
+    old, new = (re.sub(r"> {2,}<", "> <", re.sub(r'(style="[^"]*?);"', r'\1"', x)) for x in (old, new))
+    if adopted is not None:
+        adopted = re.sub(r"> {2,}<", "> <", re.sub(r'(style="[^"]*?);"', r'\1"', adopted))
     # Punctuation written as a character reference reads the same.
     old, new = (re.sub(r"&#(39|45|59);", lambda m: chr(int(m[1])), x) for x in (old, new))
     if adopted is not None:

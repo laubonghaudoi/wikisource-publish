@@ -30,6 +30,7 @@ def parser() -> argparse.ArgumentParser:
         sub.add_argument("--talk-seen", type=int, action="append", help="Current talk-page revision that a person has read and answered.")
         sub.add_argument("--recreate", action="append", help="Title an administrator has agreed may be created again after deletion.")
         sub.add_argument("--keep", action="append", help="張:修訂號 of someone else's version that a person has read and wants kept.")
+        sub.add_argument("--adopt", action="append", help="張:修訂號 of someone else's version that a person has read and that our corrected text replaces.")
     check = subs.add_parser("verify", help="Read the live edition back and compare it.")
     for sub in (make, push, check):
         sub.add_argument("--workdir", required=True)

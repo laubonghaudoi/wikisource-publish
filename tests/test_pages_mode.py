@@ -496,6 +496,11 @@ class NoteMarkTests(unittest.TestCase):
         self.assertEqual(note_marks_last(body), "文[^1]字[^2]\n<!-- scan 3 -->\n\n[^1]: 甲\n[^2]: 乙\n\n<!-- scan 4 -->\n\n## 下章\n")
         self.assertEqual(note_marks_last("[^1]: 甲<!-- scan 4 -->\n\n文"), "[^1]: 甲\n\n<!-- scan 4 -->\n\n文")
 
+    def test_style_punctuation_is_not_a_difference(self):
+        from publisher.page_site import differences
+        self.assertEqual(differences('<td style="width:1%">   <b>甲</b>', '<td style="width:1%;"> <b>甲</b>'), [])
+        self.assertTrue(differences('<td style="width:1%"> 甲', '<td style="width:2%;"> 甲'))
+
     def test_notes_follow_the_order_they_are_cited(self):
         from publisher.pages_workflow import note_marks_last
         self.assertEqual(note_marks_last("文[^b]字[^a]\n\n[^a]: 甲\n[^b]: 乙\n\n文"), "文[^b]字[^a]\n\n[^b]: 乙\n[^a]: 甲\n\n文")
@@ -505,6 +510,84 @@ class NoteMarkTests(unittest.TestCase):
         self.assertEqual(differences("==甲乙==\n\n文字", "== 甲乙 ==\n\n文字"), [])
         self.assertTrue(differences("==甲乙==\n\n文字", "=== 甲乙 ===\n\n文字"))
         self.assertEqual(differences("Etats-Unis; d'Am", "Etats&#45;Unis&#59; d&#39;Am"), [])
+
+
+class DrawnChartTests(unittest.TestCase):
+    def test_chart_drawn_as_a_table_keeps_its_layout(self):
+        from md_wikitext import convert
+        chart = '<table style="border-collapse:collapse;width:100%"><tr><td colspan="2" style="border:0"><div style="border:1px solid #000">甲&amp;部</div></td></tr></table>'
+        text = convert("前\n\n" + chart + "\n\n後\n", {})["wikitext"]
+        self.assertIn('<div style="overflow-x:auto;max-width:100%;"><table style="border-collapse:collapse;width:100%"><tr><td colspan="2" style="border:0">', text)
+        self.assertIn("甲&amp;部", text)
+
+    def test_column_widths_go_to_the_first_row(self):
+        from md_wikitext import convert
+        cols = '<table style="width:100%"><colgroup><col style="width:40%"><col style="width:60%"></colgroup><tbody>'
+        text = convert(cols + "<tr><td>甲</td><td>乙</td></tr></tbody></table>\n", {})["wikitext"]
+        self.assertIn('<tr><td style="width:40%">甲</td><td style="width:60%">乙</td></tr>', text)
+        self.assertNotIn("tbody", text)
+        # A first row that does not cover every column cannot carry the widths, so an empty row does.
+        text = convert(cols + "<tr><td>甲</td></tr><tr><td>乙</td><td>丙</td></tr></tbody></table>\n", {})["wikitext"]
+        self.assertIn('<tr><td style="border:0;padding:0;height:0.6em;width:40%"></td><td style="border:0;padding:0;height:0.6em;width:60%"></td></tr><tr><td>甲</td></tr>', text)
+
+    def test_existing_empty_row_takes_the_widths(self):
+        from md_wikitext import convert
+        chart = '<table style="width:100%"><colgroup><col style="width:40%"><col style="width:60%"></colgroup><tbody><tr><td style="border:0"></td><td style="border:0"></td></tr><tr><td>甲</td><td>乙</td></tr></tbody></table>'
+        text = convert(chart + "\n", {})["wikitext"]
+        self.assertIn('<tr><td style="border:0;width:40%"></td><td style="border:0;width:60%"></td></tr><tr><td>甲</td>', text)
+        self.assertEqual(text.count("<tr>"), 2)
+
+    def test_first_row_with_a_merged_cell_adds_the_widths_up(self):
+        from md_wikitext import convert
+        chart = '<table style="width:100%"><colgroup><col style="width:2.5%"><col style="width:2.5%"><col style="width:95%"></colgroup><tbody><tr><td colspan="2" style="border:0">甲</td><td>乙</td></tr></tbody></table>'
+        self.assertIn('<tr><td colspan="2" style="border:0;width:5%">甲</td><td style="width:95%">乙</td></tr>', convert(chart + "\n", {})["wikitext"])
+
+    def test_table_inside_a_list_item_stays_html(self):
+        from md_wikitext import convert
+        text = convert('<ul>\n<li><p>甲：</p>\n<table>\n<tr><td rowspan="2">乙</td></tr>\n</table></li>\n</ul>\n', {})["wikitext"]
+        self.assertIn('<li><p>甲：</p> <table> <tr><td rowspan="2">乙</td></tr> </table></li>', text)
+
+    def test_unsafe_chart_markup_is_refused(self):
+        from md_wikitext import ConversionError, convert
+        for bad in ('<table style="background:url(x)"><tr><td>甲</td></tr></table>', '<table style="width:1%"><tr><td onclick="x">甲</td></tr></table>',
+                    '<table style="width:1%"><tr><td><a href="x">甲</a></td></tr></table>'):
+            with self.assertRaises(ConversionError):
+                convert(bad + "\n", {})
+
+
+class NotePreviewTests(unittest.TestCase):
+    def test_note_list_may_sit_on_another_page(self):
+        from publisher.pages_workflow import _notes_apart
+        one = '<p>文<sup id="r1" class="reference"><a href="#n1">[1]</a></sup></p><p>尾</p><ol class="references"><li id="n1"><span class="mw-cite-backlink">↑</span> <span class="reference-text">註甲</span></li></ol>'
+        two = '<p>文<sup id="r1" class="reference"><a href="#n1">[9]</a></sup></p><ol class="references"><li id="n1"><span class="mw-cite-backlink">↑</span> <span class="reference-text">註甲</span></li></ol><p>尾</p>'
+        self.assertEqual(_notes_apart(one), _notes_apart(two))
+        self.assertNotEqual(_notes_apart(one), _notes_apart(two.replace("註甲", "註乙")))
+
+
+class DescriptiveRootTests(unittest.TestCase):
+    def test_root_that_only_lists_the_parts_is_left_out(self):
+        from publisher.pages_workflow import _parts
+        start = dict(張=1, 頁中=False, 開頭="")
+        row = {"文庫主頁": "甲書", "頁": [{"頁名": "甲書/上", "分頁起點": start}, {"頁名": "甲書/下", "分頁起點": dict(start, 張=5)}]}
+        with self.assertRaises(PublicationError):
+            _parts(row)
+        self.assertEqual([x["title"] for x in _parts(dict(row, 主頁只列目錄=True))], ["甲書/上", "甲書/下"])
+
+
+class AdoptTests(unittest.TestCase):
+    def test_named_revision_of_someone_else_can_be_replaced(self):
+        import tempfile
+        from unittest import mock
+        from publisher import pages_workflow as F
+        theirs = '<noinclude><pagequality level="1" user="別人" /></noinclude>舊文<noinclude></noinclude>'
+        ours = '<noinclude><pagequality level="1" user="我" /></noinclude>新文<noinclude></noinclude>'
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(F, "existing_pages", return_value={7: dict(content=theirs, revid=5, user="別人")}):
+            work = Path(d)
+            self.assertEqual(len(F.compare_existing(None, work, "甲.pdf", {7: ours})["conflict"]), 1)
+            F.adopt_versions(work, "甲.pdf", ["7:5"])
+            self.assertEqual(F.compare_existing(None, work, "甲.pdf", {7: ours})["update"], [7])
+            F.adopt_versions(work, "甲.pdf", ["7:4"])
+            self.assertEqual(len(F.compare_existing(None, work, "甲.pdf", {7: ours})["conflict"]), 1)
 
 
 class PublishTests(unittest.TestCase):

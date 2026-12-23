@@ -187,9 +187,19 @@ def keep_versions(work: Path, filename: str, values) -> None:
         _write_journal(work, title=f"Page:{filename}/{match[1]}", state="保留", revid=int(match[2]))
 
 
+def adopt_versions(work: Path, filename: str, values) -> None:
+    """Record that a person has read someone else's version of a page and wants our corrected text in its place."""
+    for value in values or []:
+        match = re.fullmatch(r"(\d+):(\d+)", value)
+        if not match:
+            raise PublicationError("接手別人版本要寫「張:修訂號」。")
+        _write_journal(work, title=f"Page:{filename}/{match[1]}", state="接手", revid=int(match[2]))
+
+
 def compare_existing(wiki, work: Path, filename: str, wanted: dict[int, str]) -> dict:
     """Sort live pages: same text, kept after review, ours to correct, in conflict, or gone since we wrote them."""
     present, done, kept = existing_pages(wiki, filename, wanted), journal_rows(work, "完成"), journal_rows(work, "保留")
+    adopted = journal_rows(work, "接手")
     out = dict(present=present, improved=[], kept=[], update=[], conflict=[], deleted=[])
     for n, text in wanted.items():
         name, row = f"Page:{filename}/{n}", present.get(n)
@@ -209,7 +219,7 @@ def compare_existing(wiki, work: Path, filename: str, wanted: dict[int, str]) ->
             out["improved"].append(n)
         elif kept.get(name, {}).get("revid") == row["revid"] and not emptied:
             out["kept"].append(n)
-        elif done.get(name, {}).get("revid") == row["revid"]:
+        elif done.get(name, {}).get("revid") == row["revid"] or adopted.get(name, {}).get("revid") == row["revid"]:
             out["update"].append(n)
         else:
             out["conflict"].append(dict(張=n, 修訂=row["revid"], 帳號=row["user"], 清空=emptied,
@@ -243,6 +253,16 @@ def unread(wiki, titles, seen=()) -> list[str]:
 def deleted_before(wiki, title: str) -> bool:
     data = wiki.request({"action": "query", "list": "logevents", "letype": "delete", "letitle": title, "lelimit": 1})
     return bool(data["query"]["logevents"])
+
+
+_NOTE_LIST = re.compile(r'<ol class="references"[^>]*>(.*?)</ol>', re.S)
+
+
+def _notes_apart(rendered: str) -> tuple[str, list[str]]:
+    """Text without note numbers and lists, and the notes themselves; a note list may sit on a later page."""
+    notes = [_plain(re.sub(r'<span class="mw-cite-backlink">.*?</span>(?=\s*<span class="reference-text)', "", x, flags=re.S))
+             for part in _NOTE_LIST.findall(rendered) for x in re.findall(r"<li\b.*?</li>", part, re.S)]
+    return _plain(re.sub(r'<sup\b[^>]*class="reference"[^>]*>.*?</sup>', "", _NOTE_LIST.sub("", rendered), flags=re.S)), sorted(notes)
 
 
 def _plain(value: str) -> str:
@@ -314,7 +334,7 @@ def _bare(rendered: str) -> list[str]:
 
 def preview(wiki, job: dict, pages: list[dict], mains: list[dict], texts: list[str]) -> dict:
     """Write-free checks: each main page as readers would see it, then every page on its own."""
-    results, shown = [], ""
+    results, shown, notes = [], "", []
     for main, whole in zip(mains, texts):
         part = pages[main["begin"]:main["end"]]
         shown_page = wiki.parse(simulate(part, job["filename"], job["sources"][main["begin"]:main["end"]], main["first"], main["last"]),
@@ -322,7 +342,9 @@ def preview(wiki, job: dict, pages: list[dict], mains: list[dict], texts: list[s
         expected_page = wiki.parse(whole, main["title"])
         joined, reference = _NUMBER.sub("", shown_page["html"]), expected_page["html"]
         a, b = _plain(joined), _plain(reference)
-        shown += a
+        body, listed = _notes_apart(joined)
+        shown += body
+        notes += listed
         left, right = paragraphs(joined), paragraphs(reference)
         row = dict(title=main["title"], text_equal=a == b, characters=len(b), paragraphs=len(right), paragraphs_equal=left == right,
                    tables_equal=table_signatures(joined) == table_signatures(reference), tables=len(table_signatures(reference)),
@@ -345,7 +367,8 @@ def preview(wiki, job: dict, pages: list[dict], mains: list[dict], texts: list[s
             if text:
                 store.append(wiki.parse(text, job["title"])["html"])
     page_leaks = [x for part in alone + aside for x in leaks(part)]
-    single = _plain("".join(alone)) == shown
+    body, listed = _notes_apart("".join(alone))
+    single = body == shown and listed == sorted(notes)
     return dict(mains=results, page_leaks=page_leaks, single_equal=single, ok=single and not page_leaks and all(x["ok"] for x in results))
 
 
@@ -435,7 +458,8 @@ def _parts(row: dict) -> list[dict]:
             raise PublicationError(f"對照檔未記「{item['頁名']}」由邊張開始。")
         name = re.sub(r'[\s"<>|{}\[\]=]+', " ", item["頁名"].split("/", 1)[-1] if "/" in item["頁名"] else "卷首").strip()
         out.append(dict(title=item["頁名"], name=name, scan=start["張"], inside=start["頁中"], opening=start["開頭"]))
-    if out[0]["title"] != row["文庫主頁"]:
+    # A root page that only describes the work and lists its parts stays as it is.
+    if out[0]["title"] != row["文庫主頁"] and not row.get("主頁只列目錄"):
         raise PublicationError("對照檔第一頁唔係主頁。")
     if len({p["name"] for p in out}) != len(out) or out[0]["scan"] != 1:
         raise PublicationError("分頁名重複，或者唔係由第一張開始。")
@@ -610,6 +634,7 @@ def prepare(args) -> dict:
     index = index_text(fields, listed)
     wanted = {n: page_text(p, "帳號") for p, n in zip(pages, sources)}
     keep_versions(work, filename, args.keep)
+    adopt_versions(work, filename, getattr(args, "adopt", None))
     state = compare_existing(wiki, work, filename, wanted)
     index_now = wiki.page("Index:" + filename)
     own_index = "Index:" + filename in journal_rows(work, "完成")

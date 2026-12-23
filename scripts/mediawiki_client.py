@@ -393,7 +393,7 @@ class MediaWikiClient:
         # This magic word is preview-only; the caller owns the published text.
         source = "__NOCONTENTCONVERT__\n" + wikitext
         data = self.request({"action": "parse", "text": source, "title": title,
-                             "contentmodel": "wikitext", "prop": "text|images|categories|links|displaytitle|parsewarnings",
+                             "contentmodel": "wikitext", "prop": "text|images|categories|links|displaytitle|parsewarnings|sections",
                              "disableeditsection": True, "disabletoc": True, "disablelimitreport": True,
                              "uselang": "zh", "variant": "zh"}, post=True)
         parsed = data.get("parse")
@@ -402,7 +402,7 @@ class MediaWikiClient:
         html = parsed.get("text", "")
         if isinstance(html, dict):
             html = html.get("*", "")
-        return {"html": html, "images": parsed.get("images", []), "title": parsed.get("title", title),
+        return {"html": html, "sections": [(int(x["level"]), x["line"]) for x in parsed.get("sections", [])], "images": parsed.get("images", []), "title": parsed.get("title", title),
                 "displaytitle": parsed.get("displaytitle"), "categories": parsed.get("categories", []),
                 "links": parsed.get("links", []), "warnings": self._redact(parsed.get("parsewarnings", [])),
                 "api_warnings": self._redact(data.get("warnings", {}))}

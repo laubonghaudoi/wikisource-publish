@@ -10,6 +10,7 @@ from publisher.models import PublicationError
 INDEX_FIELDS = ("Type", "Title", "Volume", "Language", "Author", "Translator", "Editor", "Illustrator", "Year",
                 "Publisher", "Address", "Key", "Source", "Image", "Progress", "Volumes", "Pages", "Remarks", "Width", "Css")
 ROBOT = "{{robot made}}"
+EMBEDDED = re.compile(r"<pages\b|\{\{\s*(?:transclude pages|(?:#(?:section|lst):\s*)?Page:)", re.I)
 _CROP_RE = re.compile(r"\{\{CSS image crop\n(?:\|[^\n]*\n)+\}\}")
 _WRAP_RE = re.compile(r'<div style="max-width:100%; overflow-x:auto;">\n?|\n?</div>')
 _ROBOT_RE = re.compile(r"\{\{\s*robot made\s*\}\}", re.I)
@@ -43,23 +44,6 @@ def same_page(left: str, right: str) -> bool:
     a, b = parse_page(left), parse_page(right)
     return all((a[k].rstrip() if isinstance(a[k], str) else a[k]) == (b[k].rstrip() if isinstance(b[k], str) else b[k])
                for k in ("level", "header", "body", "footer"))
-
-
-def runs_of(numbers: list[int]) -> list[list[int]]:
-    """Group source pages, in reading order, into ascending runs (at most 1000) and descending runs.
-
-    <pages> cannot count down, so descending runs are transcluded page by page.
-    """
-    runs: list[list[int]] = []
-    for n in numbers:
-        run = runs[-1] if runs else None
-        if run and n == run[-1] + 1 and (len(run) == 1 or run[0] < run[-1]) and len(run) < 1000:
-            run.append(n)
-        elif run and n == run[-1] - 1 and (len(run) == 1 or run[0] > run[-1]):
-            run.append(n)
-        else:
-            runs.append([n])
-    return runs
 
 
 def pagelist(total: int, folio: dict | None, sources: list[int]) -> str:
@@ -309,20 +293,6 @@ def headings(whole: str, levels=(2, 3)) -> list[tuple[int, str, str]]:
     return out
 
 
-def contents(whole: str) -> str:
-    rows = headings(whole)
-    if len(rows) < 2:
-        return ""
-    lines, open_levels = [], []
-    for level, target, label in rows:
-        while open_levels and open_levels[-1] >= level:
-            open_levels.pop()
-        open_levels.append(level)
-        lines.append("*" * len(open_levels) + f" [[#{target}|{label}]]")
-    lines = "\n".join(lines)
-    return "{{Auxiliary Table of Contents/s|style=display:flow-root}}\n" + lines + "\n{{Auxiliary Table of Contents/e}}"
-
-
 def image_key(link: str) -> tuple[str, int | None]:
     """Identify an image by file and scan page, ignoring size, caption and alternative text."""
     parts = link[2:-2].split("|")
@@ -339,32 +309,44 @@ def edit_head(head: str, edits: list[dict]) -> str:
     return head
 
 
-def embed(filename: str, sources: list[int], excluded=(), first: str = "", last: str = "") -> str:
-    """One <pages> tag per ascending run; duplicate scans are transcribed but not transcluded.
-
-    ``first`` and ``last`` name the section to start from on the first page and to stop after on the last.
-    """
-    runs = runs_of(sources)
-    out = []
-    for k, numbers in enumerate(runs):
-        a, b = numbers[0], numbers[-1]
-        begin, stop = first if k == 0 else "", last if k == len(runs) - 1 else ""
-        if b < a:
-            if begin or stop:
-                raise PublicationError("倒讀部分唔可以再分章。")
-            pages = "".join(f"{{{{Page:{filename}/{n}}}}}" for n in numbers if n not in excluded)
-            out.append(f'<div class="prp-pages-output" lang="zh-Hant">\n{pages}\n</div>')
-            continue
-        skip = [n for n in sorted(excluded) if a <= n <= b]
-        if len(skip) == b - a + 1:
-            continue
-        extra = f' exclude="{",".join(map(str, skip))}"' if skip else ""
-        if begin and begin == stop and a == b:
-            extra += f' onlysection="{begin}"'
+def labels(listed: str, numbers) -> dict[int, str]:
+    """What the index page calls each scan; the page numbers beside the text use the same names."""
+    starts, names = {}, {}
+    for a, b, value, name in re.findall(r' (\d+)(?:to(\d+))?=(?:(\d+)|"([^"]*)")', listed):
+        if value:
+            starts[int(a)] = int(value)
         else:
-            extra += (f' fromsection="{begin}"' if begin else "") + (f' tosection="{stop}"' if stop else "")
-        out.append(f'<pages index="{filename}" from="{a}" to="{b}"{extra} />')
-    return "\n\n".join(out)
+            names.update(dict.fromkeys(range(int(a), int(b or a) + 1), name))
+    out = {}
+    for n in numbers:
+        at = max((x for x in starts if x <= n), default=1)
+        out[n] = names.get(n, str(starts.get(at, 1) + n - at))
+    return out
+
+
+def marker(filename: str, n: int, label: str | int) -> str:
+    """The page number <pages> would print beside the text."""
+    return f"<span>{{{{:MediaWiki:Proofreadpage_pagenum_template|page=Page:{filename}/{n}|num={label}}}}}</span>"
+
+
+def embed(filename: str, sources: list[int], excluded=(), first: str = "", last: str = "", names=None, blank=()) -> str:
+    """Transclude every scan by name, in reading order; duplicate scans are transcribed but not transcluded.
+
+    <pages> keeps headings out of the table of contents beside the text, and {{transclude pages}} joins the lines
+    of a table and fails after about 250 scans. ``first`` and ``last`` name the one section wanted from the first
+    and from the last page. Scans in ``blank`` show no page number, as with <pages>.
+    """
+    if first and last and len(sources) == 1 and first != last:
+        raise PublicationError("同一張唔可以橫跨兩個分段。")
+    out = []
+    for k, n in enumerate(sources):
+        if n in excluded:
+            continue
+        part = (first if k == 0 else "") or (last if k == len(sources) - 1 else "")
+        body = f"{{{{#section:Page:{filename}/{n}|{part}}}}}" if part else f"{{{{Page:{filename}/{n}}}}}"
+        out.append(("" if n in blank else marker(filename, n, (names or {}).get(n, n))) + body)
+    # The comments only put each scan on its own line for whoever edits the page.
+    return '<div class="prp-pages-output" lang="zh-Hant">\n' + "<!--\n-->".join(out) + "\n</div>" if out else ""
 
 
 def rebuild_main(live: str, whole: str, filename: str, sources: list[int], title: str = "", head_edits=(),
@@ -375,7 +357,7 @@ def rebuild_main(live: str, whole: str, filename: str, sources: list[int], title
     shows what other editors changed, separately from corrections made to the new copy.
     ``dropped`` are our own facsimiles, as (file, page, caption), that were reviewed and are not carried over.
     """
-    if re.search(r"<pages\b|\{\{\s*transclude pages", live, re.I):
+    if EMBEDDED.search(live):
         raise PublicationError("主頁已經有嵌入，要人手處理。")
     known = previous if previous is not None else whole
     head, rest = split_head(live)
@@ -400,7 +382,7 @@ def rebuild_main(live: str, whole: str, filename: str, sources: list[int], title
         head = f"{head.rstrip()}\n\n[[File:{filename}|thumb|{title}原文掃描]]"
     # MobileFrontend lifts the first top-level paragraph above the images; without this line it takes the licence label.
     pointer = f"本書文字嵌入自[[Index:{filename}|逐頁校對頁]]，歡迎對照掃描修訂。"
-    text = "\n\n".join(x for x in (head.rstrip(), pointer, contents(whole), embedded or embed(filename, sources, excluded), tail.strip()) if x)
+    text = "\n\n".join(x for x in (head.rstrip(), pointer, embedded or embed(filename, sources, excluded), tail.strip()) if x)
     now = pictures(body, title, group=False)
     attached = [row for row in now if row.box is None and row.file == filename and row.page
                 and row.caption == f"第{row.page}張原圖" and row[:3] not in {x[:3] for x in before}]
@@ -442,20 +424,8 @@ def rebuild_main(live: str, whole: str, filename: str, sources: list[int], title
                 stale_notes=re.findall(r"[^。\n]*(?:原圖|原頁|附圖|書影)[^。\n]*。", head) if attached or retired else [])
 
 
-def seams(pages: list[dict], sources: list[int]) -> list[int]:
-    """Scans where a new transcluded run starts in the middle of a paragraph, list or table."""
-    bad, at = [], 0
-    for run in runs_of(sources):
-        if at:
-            following = next((p for p in pages[at:] if p["body"] and not p.get("excluded")), None)
-            if following is not None and (following["join"] not in ("block", "start") or following["header"]):
-                bad.append(pages[at]["scan"])
-        at += len(run)
-    return bad
-
-
 def simulate(pages: list[dict], filename: str, sources: list[int], first: str = "", last: str = "") -> str:
-    """Reproduce the string ProofreadPage builds for each <pages> run, for write-free previews."""
+    """The text MediaWiki sees once embed() is expanded, for write-free previews."""
     rows = []
     for i, (page, n) in enumerate(zip(pages, sources)):
         text = (page["lead"] + page["body"] + page["tail"]).rstrip()
@@ -481,24 +451,16 @@ def section_of(text: str, first: str = "", last: str = "") -> str:
 
 def simulate_raw(rows: list[tuple[int, str, int, bool]], filename: str) -> str:
     """``rows`` are (scan page, transcluded text, quality level, excluded) in reading order."""
-    out, at = [], 0
-    for numbers in runs_of([row[0] for row in rows]):
-        text, down = "", numbers[-1] < numbers[0]
-        for n, body, level, excluded in rows[at : at + len(numbers)]:
-            if excluded:
-                continue
-            if re.match(r"\{\||[:;#*]", body):
-                body = "\n" + body
-            if level and not down:
-                text += (f"<span>{{{{:MediaWiki:Proofreadpage_pagenum_template|page=Page:{filename}/{n}|num={n}"
-                         f"|formatted={n}|quality={level}}}}}</span>")
-            text += body
-        at += len(numbers)
-        if text:
-            out.append('<div class="prp-pages-output" lang="zh-Hant">\n' + text + "\n</div>")
-    return "\n\n".join(out)
+    text = ""
+    for n, body, level, excluded in rows:
+        if excluded:
+            continue
+        if re.match(r"\{\||[:;#*]", body):
+            body = "\n" + body
+        text += (marker(filename, n, n) if level else "") + body
+    return '<div class="prp-pages-output" lang="zh-Hant">\n' + text + "\n</div>" if text else ""
 
 
 def transcluded(stored: str) -> str:
-    """What <pages> takes from one stored Page:, whoever edited it last."""
+    """What is transcluded from one stored Page:, whoever edited it last."""
     return re.sub(r"<noinclude>.*?</noinclude>", "", stored, flags=re.S).rstrip()

@@ -17,8 +17,8 @@ from urllib.parse import unquote
 from md_wikitext import Node, _parse, canonical_text, list_signatures, load_markdown, table_signatures
 from privacy_guard import check_outbound_text
 from publisher.models import CREDENTIALS, PublicationError, clients, digest, json_write, now
-from publisher.page_site import (contents, crop, embed, index_text, layout, level_of, page_text, pagelist, parse_page, rebuild_main,
-                                 same_page, seams, section_of, simulate, simulate_raw, transcluded)
+from publisher.page_site import (EMBEDDED, crop, embed, index_text, labels, layout, level_of, page_text, pagelist, parse_page, rebuild_main,
+                                 same_page, section_of, simulate, simulate_raw, transcluded)
 from publisher.page_split import PageSplitError, finish, partition, reorder, split_book
 from publisher.validation import document_structure
 
@@ -258,6 +258,11 @@ def _containers(rendered: str) -> list[str]:
     return out
 
 
+def _titles(sections: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Entries of the table of contents beside the text."""
+    return [(level, _plain(line)) for level, line in sections]
+
+
 def paragraphs(rendered: str) -> list[str]:
     """Text of each block, in order, so that merged or split paragraphs show up as differences."""
     blocks = {"p", "li", "td", "th", "dd", "dt", "h1", "h2", "h3", "h4", "h5", "h6", "caption", "pre"}
@@ -303,13 +308,14 @@ def _bare(rendered: str) -> list[str]:
 
 
 def preview(wiki, job: dict, pages: list[dict], mains: list[dict], texts: list[str]) -> dict:
-    """Write-free checks: each main page as <pages> would show it, then every page on its own."""
+    """Write-free checks: each main page as readers would see it, then every page on its own."""
     results, shown = [], ""
     for main, whole in zip(mains, texts):
         part = pages[main["begin"]:main["end"]]
-        joined = _NUMBER.sub("", wiki.parse(simulate(part, job["filename"], job["sources"][main["begin"]:main["end"]],
-                                                     main["first"], main["last"]), main["title"])["html"])
-        reference = wiki.parse(whole, main["title"])["html"]
+        shown_page = wiki.parse(simulate(part, job["filename"], job["sources"][main["begin"]:main["end"]], main["first"], main["last"]),
+                                main["title"])
+        expected_page = wiki.parse(whole, main["title"])
+        joined, reference = _NUMBER.sub("", shown_page["html"]), expected_page["html"]
         a, b = _plain(joined), _plain(reference)
         shown += a
         left, right = paragraphs(joined), paragraphs(reference)
@@ -320,15 +326,10 @@ def preview(wiki, job: dict, pages: list[dict], mains: list[dict], texts: list[s
                    leaks=leaks(joined), bare=_bare(joined))
         if left != right:
             row["paragraph_example"] = next(((x, y) for x, y in zip(left, right) if x != y), (len(left), len(right)))
-        ids = {html.unescape(x) for x in re.findall(r' id="([^"]+)"', joined)}
-        listed = wiki.parse(main["contents"], main["title"])["html"] if main["contents"] else ""
-        links = [unquote(html.unescape(x)) for x in re.findall(r'href="#([^"]+)"', listed)]
-        row["contents_links"] = len(links)
-        row["contents_equal"] = len(re.findall(r"<li\b", listed)) == len(links) == main["contents"].count("[[#")
-        row["broken_links"] = [x for x in links if x not in ids][:10]
-        row["repeated_links"] = sorted({x for x in links if links.count(x) > 1})[:10]
+        row["contents"] = len(shown_page["sections"])
+        row["contents_equal"] = _titles(shown_page["sections"]) == _titles(expected_page["sections"])
         row["ok"] = (all(row[k] for k in ("text_equal", "paragraphs_equal", "tables_equal", "lists_equal", "headings_equal", "contents_equal"))
-                     and not any(row[k] for k in ("leaks", "broken_links", "repeated_links", "bare")))
+                     and not any(row[k] for k in ("leaks", "bare")))
         results.append(row)
     alone, aside = [], []
     for i in range(0, len(pages), 25):
@@ -539,6 +540,14 @@ def prepare(args) -> dict:
         for tag in re.findall(r"<img\b[^>]*>", chunk):
             field = dict(re.findall(r'(\w+)="([^"]*)"', tag))
             captions[field.get("src")], home[field.get("src")] = html.unescape(field.get("alt", "")), int(mark[1])
+    folio = next(iter(folder.glob("*-folio.json")), None)
+    folio = json.loads(folio.read_text(encoding="utf-8")) if folio else None
+    listed = decided.get("頁碼表") or pagelist(len(pages), folio, remote_page)
+    if not re.fullmatch(r'<pagelist(?: \d+(?:to\d+)?=(?:\d+|"[^"\[\]{}().\'|<>]*"))* />', listed):
+        raise PublicationError("頁碼表格式有誤。")
+    if any(int(x) > len(pages) for m in re.finditer(r" (\d+)(?:to(\d+))?=", listed) for x in m.groups() if x):
+        raise PublicationError("頁碼表有張次超出原檔。")
+    names, blank = labels(listed, sources), {n for p, n in zip(pages, sources) if not level_of(p)}
     written = journal_rows(work, "完成")
     for i, part in enumerate(parts):
         begin = part["scan"] - 1
@@ -553,7 +562,7 @@ def prepare(args) -> dict:
                    for x in drop if home.get(x) in here]
         edits = [x for x in decided.get("頁首", []) if x["原文"] in (live["content"] or "")]
         used |= {x["原文"] for x in edits}
-        tag = embed(filename, sources[begin:end], excluded, first, last)
+        tag = embed(filename, sources[begin:end], excluded, first, last, names, blank)
         done = written.get(part["title"], {})
         finished = done.get("stage") == "main" and done.get("revid") == live["revid"]
         if finished:
@@ -563,18 +572,11 @@ def prepare(args) -> dict:
             rebuilt.append(dict(_NOTHING, **rebuild_main(live["content"], texts[i], filename, sources, title if i == 0 else "", edits,
                                                          excluded, earlier[i], tag, dropped)))
         mains.append(dict(title=part["title"], file=f"main-{i:02d}.wiki", whole=f"whole-{i:02d}.wiki", previous=f"previous-{i:02d}.wiki",
-                          begin=begin, end=end, first=first, last=last, base_revision=live["revid"], finished=finished, contents=contents(texts[i]),
+                          begin=begin, end=end, first=first, last=last, base_revision=live["revid"], finished=finished,
                           live=live["content"]))
     idle = [x["原文"][:30] for x in decided.get("頁首", []) if x["原文"] not in used]
     if idle:
         raise PublicationError(f"頁首要改嘅字句喺現版搵唔到：{idle}")
-    folio = next(iter(folder.glob("*-folio.json")), None)
-    folio = json.loads(folio.read_text(encoding="utf-8")) if folio else None
-    listed = decided.get("頁碼表") or pagelist(len(pages), folio, remote_page)
-    if not re.fullmatch(r'<pagelist(?: \d+(?:to\d+)?=(?:\d+|"[^"\[\]{}().\'|<>]*"))* />', listed):
-        raise PublicationError("頁碼表格式有誤。")
-    if any(int(x) > len(pages) for m in re.finditer(r" (\d+)(?:to(\d+))?=", listed) for x in m.groups() if x):
-        raise PublicationError("頁碼表有張次超出原檔。")
     author = record.get("author") or record.get("compiler") or record.get("editor") or []
     fields = dict(Title=f"[[{title}]]", Author="、".join(map(str, author)), Year=str(record.get("issued") or "")[:4],
                   Publisher=str(record.get("publisher") or ""), Address=str(record.get("publisher-place") or ""))
@@ -603,7 +605,7 @@ def prepare(args) -> dict:
                images_added=[x for x in _collect(rebuilt, "images_added") if x[:2] not in {(filename, remote_page[int(n) - 1]) for n in added}], image_changes=_collect(rebuilt, "image_changes"),
                taken_down=_collect(rebuilt, "taken_down"), tail_images=_collect(rebuilt, "tail_images"), outdated=_collect(rebuilt, "outdated"), stale_notes=_collect(rebuilt, "stale_notes"),
                facsimiles_retired=[x[1] for x in _collect(rebuilt, "facsimiles_retired")], images_undecided=undecided, images_dropped=drop, blank=empty, blank_unchecked=unchecked, excluded=excluded,
-               level_one=result["level_one"], seams=seams(pages, sources), manual=manual, pages=pages)
+               level_one=result["level_one"], manual=manual, pages=pages)
     names = {"index.wiki": index}
     for main, row, text in zip(mains, rebuilt, texts):
         names |= {main["file"]: row["text"], main["whole"]: text, main["previous"]: main["live"]}
@@ -630,7 +632,6 @@ def prepare(args) -> dict:
         (job["differences"], "主頁現版同上次館稿有出入"),
         (job["stale_notes"] and "頁首說明" not in accepted, "頁首說明仲提到已移走嘅原圖"),
         (job["level_one"] > 1 and "一級標題" not in accepted, "有多過一個一級標題"),
-        (job["seams"], "嵌入分段落喺段落或者表格中間"),
         ([m for m in manual if f"頁界:{m['scan']}" not in accepted], "有頁界要人手核對"),
         (not job["preview"]["ok"], "預覽未通過")) if flag]
     job["blockers"], job["status"] = blockers, "blocked" if blockers else "prepared"
@@ -744,7 +745,7 @@ def publish(args) -> dict:
         done = journal_rows(work, "完成").get(main["title"])
         if done or main.get("finished"):
             live = wiki.page(main["title"])
-            if (not done or live["revid"] != done.get("revid")) and not re.search(r"<pages\b|\{\{Page:", live["content"] or ""):
+            if (not done or live["revid"] != done.get("revid")) and not EMBEDDED.search(live["content"] or ""):
                 raise PublicationError(f"「{main['title']}」換過之後俾人改返，要人手睇過先繼續。")
             continue
         ready()
@@ -773,10 +774,12 @@ def verify(args) -> dict:
                 level = re.search(r'<pagequality level="([0-4])"', present[n]["content"])
                 text = section_of(transcluded(present[n]["content"]), main["first"] if k == 0 else "", main["last"] if k == len(numbers) - 1 else "")
                 rows.append((n, text, int(level[1]) if level else 1, n in job["excluded"]))
-        data = wiki.request({"action": "parse", "page": main["title"], "prop": "text|revid", "disableeditsection": 1})["parse"]
+        data = wiki.request({"action": "parse", "page": main["title"], "prop": "text|revid|sections", "disableeditsection": 1})["parse"]
         rendered = data["text"] if isinstance(data["text"], str) else data["text"]["*"]
         regions = _containers(rendered)
-        expected = _containers(wiki.parse(simulate_raw(rows, job["filename"]), main["title"])["html"])
+        built = wiki.parse(simulate_raw(rows, job["filename"]), main["title"])
+        expected, titles = _containers(built["html"]), _titles(built["sections"])
+        listed = _titles([(int(x["level"]), x["line"]) for x in data.get("sections", [])])
         whole = wiki.parse((work / main["whole"]).read_text(encoding="utf-8"), main["title"])["html"]
         # A run of blank scans shows nothing; the site may or may not leave an empty box for it.
         got, want = [x for x in map(paragraphs, regions) if x], [x for x in map(paragraphs, expected) if x]
@@ -785,6 +788,7 @@ def verify(args) -> dict:
             outside = outside.replace(region, "")
         outside = _plain(outside)
         reports.append(dict(title=main["title"], revision=data["revid"], regions=len(regions), text_equal=bool(got) and got == want,
+                            contents=len(listed), contents_equal=any(listed[k:k + len(titles)] == titles for k in range(len(listed) - len(titles) + 1)),
                             as_prepared=[p for x in got for p in x] == paragraphs(whole), leaks=[x for r in regions for x in leaks(r)],
                             repeated=[p[:20] for x in want for p in x if len(p) >= 30 and re.sub(r"\s+", "", p) in outside][:10]))
     others = bool(state["improved"] or state["kept"])
@@ -792,6 +796,6 @@ def verify(args) -> dict:
                   conflict=state["conflict"], improved=state["improved"], kept=state["kept"], update=state["update"],
                   page_revisions={str(n): row["revid"] for n, row in sorted(present.items())})
     report["ok"] = (not any(report[k] for k in ("missing", "conflict", "update"))
-                    and all(x["text_equal"] and not x["leaks"] and not x["repeated"] and (x["as_prepared"] or others) for x in reports))
+                    and all(x["text_equal"] and x["contents_equal"] and not x["leaks"] and not x["repeated"] and (x["as_prepared"] or others) for x in reports))
     json_write(work / "pages-verification.json", report)
     return report

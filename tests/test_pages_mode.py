@@ -13,9 +13,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from publisher import pages_workflow as flow  # noqa: E402
 from publisher.models import PublicationError, digest, json_write  # noqa: E402
-from publisher.page_site import (contents, crop, differences, embed, headings, images, index_text, pagelist, page_text,  # noqa: E402
-                                 parse_page, rebuild_main, runs_of, same_page, seams, simulate)
+from publisher.page_site import (crop, differences, embed, headings, images, index_text, labels, marker, pagelist, page_text,  # noqa: E402
+                                 parse_page, rebuild_main, same_page, simulate)
 from publisher.page_split import PageSplitError, finish, partition, reorder, split_book  # noqa: E402
+
+
+def shown(*args):
+    """embed() without the wrapper, page numbers and line breaks."""
+    text = embed(*args)
+    return re.sub(r"<span>.*?</span>|<!--\n-->", "", text)[len('<div class="prp-pages-output" lang="zh-Hant">\n'):-len("\n</div>")]
 
 
 def cut(body, images=None, **kw):
@@ -108,8 +114,11 @@ class PartitionTests(unittest.TestCase):
         self.assertNotIn("第二章", first)
         self.assertNotIn("續。", second)
         self.assertIn("</span>\n== 第二章 ==", second)
-        self.assertEqual(embed("書.pdf", [1, 2], (), "", "卷首"), '<pages index="書.pdf" from="1" to="2" tosection="卷首" />')
-        self.assertEqual(embed("書.pdf", [2], (), "下", "下"), '<pages index="書.pdf" from="2" to="2" onlysection="下" />')
+        self.assertEqual(shown("書.pdf", [1, 2], (), "", "卷首"), "{{Page:書.pdf/1}}{{#section:Page:書.pdf/2|卷首}}")
+        self.assertEqual(shown("書.pdf", [2, 3], (), "下", ""), "{{#section:Page:書.pdf/2|下}}{{Page:書.pdf/3}}")
+        self.assertEqual(shown("書.pdf", [2], (), "下", "下"), "{{#section:Page:書.pdf/2|下}}")
+        with self.assertRaises(PublicationError):
+            embed("書.pdf", [2], (), "上", "下")
 
     def test_page_start_needs_no_section(self):
         result = split_book("<!-- scan 1 -->\n甲。<!-- scan 2 -->\n\n## 第二章\n\n丙。\n", {})
@@ -143,10 +152,9 @@ class ReversedTests(unittest.TestCase):
         self.assertEqual([p["scan"] for p in result["pages"]], order)
         self.assertEqual([p["join"] for p in result["pages"]], ["start", "block", "space"])
         self.assertEqual(result["pages"][1]["body"] + result["pages"][1]["tail"], "English one&#32;")
-        self.assertEqual(embed("書.pdf", order), '<pages index="書.pdf" from="1" to="1" />\n\n<div class="prp-pages-output" lang="zh-Hant">\n{{Page:書.pdf/3}}{{Page:書.pdf/2}}\n</div>')
+        self.assertEqual(shown("書.pdf", order), "{{Page:書.pdf/1}}{{Page:書.pdf/3}}{{Page:書.pdf/2}}")
         text = simulate(result["pages"], "書.pdf", order)
-        self.assertIn("English one&#32;two ends.", text)
-        self.assertEqual(seams(result["pages"], order), [])
+        self.assertIn("English one&#32;" + marker("書.pdf", 2, 2) + "two ends.", text)
         body = "<!-- scan 1 -->\n甲<!-- scan 2 -->乙。<!-- scan 3 -->\n\ntwo<!-- scan 4 -->\n\none"
         pages = split_book(reorder(body, [1, 2, 4, 3], {}), {}, order=[1, 2, 4, 3])["pages"]
         self.assertEqual([p["join"] for p in pages], ["start", "inline", "block", "block"])
@@ -177,21 +185,24 @@ class SiteTests(unittest.TestCase):
             page_text(self.page, "account@upload")
 
     def test_long_books_and_duplicate_scans(self):
-        self.assertEqual([(r[0], r[-1]) for r in runs_of(list(range(1, 1203)))], [(1, 1000), (1001, 1202)])
-        self.assertEqual(embed("書.pdf", [1, 2, 3], [2]), '<pages index="書.pdf" from="1" to="3" exclude="2" />')
-        self.assertEqual(embed("書.pdf", [1, 4, 2], [2]),
-                         '<pages index="書.pdf" from="1" to="1" />\n\n<pages index="書.pdf" from="4" to="4" />')
+        self.assertEqual(shown("書.pdf", [1, 2, 3], [2]), "{{Page:書.pdf/1}}{{Page:書.pdf/3}}")
+        self.assertEqual(shown("書.pdf", range(1, 1203)).count("{{Page:"), 1202)
+        self.assertEqual(embed("書.pdf", [2], [2]), "")
         hidden = dict(self.page, body="重出", excluded=True)
         self.assertNotIn("重出", simulate([self.page, hidden], "書.pdf", [1, 2]))
 
-    def test_run_boundary_inside_a_paragraph_is_reported(self):
+    def test_page_numbers_follow_the_index(self):
+        listed = '<pagelist 1to3="–" 4=1 6="附" 9=20 />'
+        self.assertEqual(labels(listed, [1, 3, 4, 5, 6, 7, 9, 10]), {1: "–", 3: "–", 4: "1", 5: "2", 6: "附", 7: "4", 9: "20", 10: "21"})
+        self.assertEqual(labels("<pagelist />", [1, 7]), {1: "1", 7: "7"})
+        text = embed("書.pdf", [1, 2, 3], (), "", "", {1: "–", 3: "1"}, {2})
+        self.assertEqual(text, '<div class="prp-pages-output" lang="zh-Hant">\n' + marker("書.pdf", 1, "–") + "{{Page:書.pdf/1}}<!--\n-->{{Page:書.pdf/2}}<!--\n-->"
+                         + marker("書.pdf", 3, "1") + "{{Page:書.pdf/3}}\n</div>")
+        self.assertNotIn("pagenum", simulate([dict(self.page, body="")], "書.pdf", [1]))
+
+    def test_a_paragraph_may_cross_scans_that_are_not_neighbours(self):
         pages = cut("<!-- scan 1 -->\n甲乙<!-- scan 2 -->丙丁<!-- scan 3 -->\n\n戊\n")
-        self.assertEqual(seams(pages, [1, 3, 2]), [2])
-        self.assertEqual(seams(pages, [1, 2, 3]), [])
-        self.assertEqual(simulate(pages, "書.pdf", [1, 3, 2]).count("prp-pages-output"), 2)
-        pages = cut("<!-- scan 1 -->\n甲。<!-- scan 2 --><!-- scan 3 -->\n\n乙\n")
-        pages[1].update(body="重出", excluded=True)
-        self.assertEqual(seams(pages, [1, 3, 2]), [])
+        self.assertIn("甲乙" + marker("書.pdf", 5, 5) + "丙丁", simulate(pages, "書.pdf", [1, 5, 3]))
 
     def test_crop_box(self):
         text = crop("書.pdf", 5, [100, 50, 300, 250], [500, 700], "某|照", 400, 900)
@@ -245,8 +256,7 @@ class SiteTests(unittest.TestCase):
             crop("書.pdf", 5, [300, 50, 100, 250], [500, 700], "", 400, 900)
 
     def test_reordered_source_pages(self):
-        self.assertEqual(runs_of([1, 3, 4, 5, 2]), [[1], [3, 4, 5], [2]])
-        self.assertEqual(runs_of([1, 2, 3, 6, 5, 4]), [[1, 2, 3], [6, 5, 4]])
+        self.assertEqual(shown("書.pdf", [1, 3, 2]), "{{Page:書.pdf/1}}{{Page:書.pdf/3}}{{Page:書.pdf/2}}")
 
     def test_pagelist_follows_source_order(self):
         folio = {"pages": {"2": {"folio": 1}, "3": {"folio": 2}, "4": {"folio": None}}}
@@ -262,9 +272,6 @@ class SiteTests(unittest.TestCase):
     def test_repeated_headings_get_suffix(self):
         self.assertEqual([h[1] for h in headings("== 甲 ==\n\n=== 乙 ===\n\n== 甲 ==\n")], ["甲", "乙", "甲_2"])
         self.assertEqual([h[1] for h in headings("== 一　總則 ==\n\n== 一 總則 ==\n")], ["一　總則", "一 總則_2"])
-        self.assertEqual(contents("== 甲 ==\n"), "")
-        self.assertIn("\n* [[#乙|乙]]\n* [[#甲|甲]]\n** [[#丙|丙]]\n", contents("=== 乙 ===\n\n== 甲 ==\n\n=== 丙 ===\n"))
-        self.assertIn("flow-root}}\n* [[#甲|甲]]\n** [[#乙|乙]]\n{{", contents("== 甲 ==\n\n=== 乙 ===\n"))
 
     live = ("{{header\n | title = 書\n | notes = 見{{tl|x}}。\n}}\n\n[[File:書.pdf|thumb|書原文掃描]]\n\n甲。\n\n== 題 ==\n\n乙。\n\n"
             "[[File:書.pdf|page=2|frameless|480px|alt=第2張原圖|第2張原圖]]\n\n本文\n{{PD-old}}\n\n[[Category:書]]")
@@ -274,7 +281,9 @@ class SiteTests(unittest.TestCase):
         result = rebuild_main(self.live, self.whole, "書.pdf", [1, 2], "書")
         self.assertEqual(result["differences"], [])
         self.assertTrue(result["robot_added"])
-        self.assertIn('}}\n{{robot made}}\n\n[[File:書.pdf|thumb|書原文掃描]]\n\n本書文字嵌入自[[Index:書.pdf|逐頁校對頁]]，歡迎對照掃描修訂。\n\n<pages index="書.pdf" from="1" to="2" />', result["text"])
+        self.assertIn('}}\n{{robot made}}\n\n[[File:書.pdf|thumb|書原文掃描]]\n\n本書文字嵌入自[[Index:書.pdf|逐頁校對頁]]，歡迎對照掃描修訂。\n\n<div class="prp-pages-output" lang="zh-Hant">\n<span>', result["text"])
+        self.assertIn("{{Page:書.pdf/2}}\n</div>\n\n本文\n{{PD-old}}", result["text"])
+        self.assertNotIn("Auxiliary Table of Contents", result["text"])
         self.assertTrue(result["text"].endswith("本文\n{{PD-old}}\n\n[[Category:書]]"))
         self.assertNotIn("甲。", result["text"])
         again = rebuild_main(self.live.replace("}}\n\n[[File", "}}\n{{Robot made}}\n\n[[File", 1), self.whole, "書.pdf", [1, 2], "書")
@@ -423,6 +432,9 @@ class SiteTests(unittest.TestCase):
     def test_already_transcluded_page_is_refused(self):
         with self.assertRaises(PublicationError):
             rebuild_main(self.live + '<pages index="書.pdf" from=1 to=2 />', self.whole, "書.pdf", [1, 2])
+        for tag in ("{{Page:書.pdf/1}}", "{{#section:Page:書.pdf/1|下}}", "{{transclude pages|書.pdf|1|2}}"):
+            with self.assertRaises(PublicationError):
+                rebuild_main(self.live + tag, self.whole, "書.pdf", [1, 2])
 
     def test_simulation_inserts_newline_before_block_syntax(self):
         text = simulate([self.page, dict(self.page, body="{| \n|}")], "書.pdf", [1, 2])
@@ -494,7 +506,7 @@ class PublishTests(unittest.TestCase):
             (self.work / name).write_text(text, encoding="utf-8")
         self.job = dict(title="書", filename="書.pdf", commons_sha1="s", sources=[1, 2], pages=pages, blockers=[],
                         mains=[dict(title="書", file="main-00.wiki", whole="whole-00.wiki", previous="previous-00.wiki", begin=0, end=2,
-                                    first="", last="", base_revision=5, contents="")],
+                                    first="", last="", base_revision=5)],
                         account="某用戶", prepared_utc="2026-12-21T00:00:00.000+00:00", watched=["User talk:某用戶", "Talk:書"], excluded=[], index_revision=7,
                         files={n: digest(self.work / n) for n in names}) | change
         self.job["seal"] = flow._seal(self.job)
@@ -747,13 +759,13 @@ class PublishTests(unittest.TestCase):
         with self.assertRaises(PublicationError):
             self.run_stage(FakeWiki(), "index")
 
-    def verify(self, wiki, main):
+    def verify(self, wiki, main, listed=(), titles=()):
         class Parser(FakeWiki):
             def request(self, params, post=False):
-                return {"parse": {"text": main, "revid": 9}} if params.get("action") == "parse" else super().request(params, post)
+                return {"parse": {"text": main, "revid": 9, "sections": [dict(level=str(a), line=b) for a, b in listed]}} if params.get("action") == "parse" else super().request(params, post)
 
             def parse(self, text, title):
-                return {"html": re.sub(r"<span>.*?</span>", "", text) if "prp-pages-output" in text else f"<p>{text}</p>"}
+                return {"html": re.sub(r"<span>.*?</span>", "", text) if "prp-pages-output" in text else f"<p>{text}</p>", "sections": list(titles)}
         site = Parser(pages=wiki.pages)
         with mock.patch.object(flow, "_login", return_value=(FakeCommons(), site)):
             return flow.verify(SimpleNamespace(workdir=str(self.work), credentials=None))
@@ -783,6 +795,10 @@ class PublishTests(unittest.TestCase):
         for bad in ("甲", "", "甲乙甲乙", "乙甲"):
             self.assertFalse(self.verify(wiki, region % bad)["ok"], bad)
         self.assertFalse(self.verify(wiki, "<p>甲乙</p>")["ok"])
+        titles = [(2, "第一章"), (3, "一")]
+        self.assertTrue(self.verify(wiki, region % "甲乙", [(2, "第一章"), (3, "<i>一</i>"), (2, "註釋")], titles)["ok"])
+        for listed in ([], titles[:1], [(2, "第一章"), (2, "一")], titles[::-1]):
+            self.assertFalse(self.verify(wiki, region % "甲乙", listed, titles)["ok"], listed)
 
     def test_paragraph_comparison_sees_merged_paragraphs(self):
         self.assertNotEqual(flow.paragraphs("<p>甲</p><p>乙</p>"), flow.paragraphs("<p>甲乙</p>"))
@@ -837,7 +853,8 @@ class PrepareTests(unittest.TestCase):
         job = self.prepare()
         self.assertEqual((job["blockers"], job["facsimiles_retired"]), ([], [1]))
         text = (self.root / "工作/main-01.wiki").read_text(encoding="utf-8")
-        self.assertIn('<pages index="書.pdf" from="3" to="4" />', text)
+        self.assertIn("{{Page:書.pdf/3}}<!--\n-->", text)
+        self.assertNotIn("{{Page:書.pdf/2}}", text)
 
     def test_only_the_part_that_showed_a_facsimile_may_lose_it(self):
         self.wiki.pages["書/下篇"] = self.PART.replace("下篇文字。", "下篇文字。\n\n[[File:書.pdf|page=1|thumb|alt=第1張]]")

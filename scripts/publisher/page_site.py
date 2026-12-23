@@ -334,9 +334,30 @@ def labels(listed: str, numbers) -> dict[int, str]:
     return out
 
 
+class SplitFile(str):
+    """A scan kept in several files one after another. It reads as the first file's name; pages count on through all of them."""
+
+    parts: list[tuple[str, str, int]]
+
+    def __new__(cls, parts):
+        self = super().__new__(cls, parts[0][0])
+        self.parts = [tuple(x) for x in parts]
+        return self
+
+
+def scan_page(filename: str, n: int) -> str:
+    """Title of the Page: entry for scan ``n`` of the whole book."""
+    at = n
+    for name, _, count in getattr(filename, "parts", None) or [(filename, "", None)]:
+        if count is None or at <= count:
+            return f"Page:{name}/{at}"
+        at -= count
+    raise PublicationError(f"第 {n} 張超出原檔。")
+
+
 def marker(filename: str, n: int, label: str | int) -> str:
     """The page number <pages> would print beside the text."""
-    return f"<span>{{{{:MediaWiki:Proofreadpage_pagenum_template|page=Page:{filename}/{n}|num={label}}}}}</span>"
+    return f"<span>{{{{:MediaWiki:Proofreadpage_pagenum_template|page={scan_page(filename, n)}|num={label}}}}}</span>"
 
 
 def embed(filename: str, sources: list[int], excluded=(), first: str = "", last: str = "", names=None, blank=()) -> str:
@@ -353,7 +374,7 @@ def embed(filename: str, sources: list[int], excluded=(), first: str = "", last:
         if n in excluded:
             continue
         part = (first if k == 0 else "") or (last if k == len(sources) - 1 else "")
-        body = f"{{{{#section:Page:{filename}/{n}|{part}}}}}" if part else f"{{{{Page:{filename}/{n}}}}}"
+        body = f"{{{{#section:{scan_page(filename, n)}|{part}}}}}" if part else f"{{{{{scan_page(filename, n)}}}}}"
         out.append(("" if n in blank else marker(filename, n, (names or {}).get(n, n))) + body)
     # The comments only put each scan on its own line for whoever edits the page.
     return '<div class="prp-pages-output" lang="zh-Hant">\n' + "<!--\n-->".join(out) + "\n</div>" if out else ""

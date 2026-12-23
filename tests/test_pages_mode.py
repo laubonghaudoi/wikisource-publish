@@ -574,6 +574,35 @@ class DescriptiveRootTests(unittest.TestCase):
         self.assertEqual([x["title"] for x in _parts(dict(row, 主頁只列目錄=True))], ["甲書/上", "甲書/下"])
 
 
+class SplitFileTests(unittest.TestCase):
+    def test_pages_count_on_into_the_next_file(self):
+        from publisher.page_site import SplitFile, embed, scan_page
+        book = SplitFile([("甲1.pdf", "a", 3), ("甲2.pdf", "b", 2)])
+        self.assertEqual([scan_page(book, n) for n in (1, 3, 4, 5)], ["Page:甲1.pdf/1", "Page:甲1.pdf/3", "Page:甲2.pdf/1", "Page:甲2.pdf/2"])
+        self.assertEqual(scan_page("乙.pdf", 9), "Page:乙.pdf/9")
+        with self.assertRaises(PublicationError):
+            scan_page(book, 6)
+        text = embed(book, [3, 4])
+        self.assertIn("{{Page:甲1.pdf/3}}", text)
+        self.assertIn("|page=Page:甲2.pdf/1|num=4}}", text)
+
+    def test_every_file_is_checked(self):
+        from publisher import pages_workflow as F
+
+        class Commons:
+            def file_info(self, name):
+                return {"甲1.pdf": dict(sha1="a", pagecount=3), "甲2.pdf": dict(sha1="b", pagecount=2)}[name]
+        row = {"共享資源檔": "甲1.pdf", "共享資源SHA1": "a", "續檔": [{"共享資源檔": "甲2.pdf", "共享資源SHA1": "b"}]}
+        book = F._scan_files(Commons(), row)
+        self.assertEqual(book.parts, [("甲1.pdf", "a", 3), ("甲2.pdf", "b", 2)])
+        F._check_files(Commons(), book, "a", 5)
+        with self.assertRaises(PublicationError):
+            F._check_files(Commons(), book, "a", 6)
+        row["續檔"][0]["共享資源SHA1"] = "x"
+        with self.assertRaises(PublicationError):
+            F._check_files(Commons(), F._scan_files(Commons(), row), "a", 5)
+
+
 class AdoptTests(unittest.TestCase):
     def test_named_revision_of_someone_else_can_be_replaced(self):
         import tempfile
@@ -792,6 +821,34 @@ class PublishTests(unittest.TestCase):
         with self.assertRaises(PublicationError):
             self.run_stage(wiki, "pages")
         self.assertEqual(wiki.edits, [])
+
+    def test_approved_index_of_someone_else_is_filled_in(self):
+        wiki = FakeWiki(pages={"Index:書.pdf": "空範本"})
+        self.run_stage(wiki, "index")
+        self.assertEqual((wiki.pages["Index:書.pdf"], wiki.edits[0]["base"]), ("索引", 7))
+        # Changed again after it was approved: nothing is written.
+        (self.work / flow.JOURNAL).unlink()
+        wiki = FakeWiki(pages={"Index:書.pdf": "空範本"})
+        wiki.revs["Index:書.pdf"] = 8
+        with self.assertRaises(AssertionError):
+            self.run_stage(wiki, "index")
+        self.assertEqual(wiki.edits, [])
+
+    def test_split_book_writes_both_index_pages_and_every_page(self):
+        (self.work / "index-2.wiki").write_text("索引二", encoding="utf-8")
+        files = dict(self.job["files"]) | {"index-2.wiki": digest(self.work / "index-2.wiki")}
+        self.write_job(parts=[["書.pdf", "s", 1], ["書二.pdf", "t", 1]], files=files, index_revision=None,
+                       indexes=[dict(title="Index:書.pdf", file="index.wiki", revision=None, begin=0), dict(title="Index:書二.pdf", file="index-2.wiki", revision=None, begin=1)])
+
+        class Commons:
+            def file_info(self, name):
+                return dict(sha1={"書.pdf": "s", "書二.pdf": "t"}[name], pagecount=1)
+        wiki = FakeWiki(pages={"書": "舊"})
+        wiki.revs["書"] = 5
+        self.run_stage(wiki, "index", Commons())
+        self.assertEqual({"Index:書.pdf": "索引", "Index:書二.pdf": "索引二"}, {k: v for k, v in wiki.pages.items() if k.startswith("Index:")})
+        self.run_stage(wiki, "pages", Commons())
+        self.assertEqual(sorted(k for k in wiki.pages if k.startswith("Page:")), ["Page:書.pdf/1", "Page:書二.pdf/1"])
 
     def test_interval_counts_from_the_attempt_when_the_run_is_killed(self):
         wiki = FakeWiki(pages={"Index:書.pdf": "索引"})

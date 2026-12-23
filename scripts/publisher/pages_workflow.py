@@ -17,8 +17,8 @@ from urllib.parse import unquote
 from md_wikitext import Node, _parse, canonical_text, list_signatures, load_markdown, table_signatures
 from privacy_guard import check_outbound_text
 from publisher.models import CREDENTIALS, PublicationError, clients, digest, json_write, now
-from publisher.page_site import (EMBEDDED, crop, embed, index_text, labels, layout, level_of, page_text, pagelist, parse_page, rebuild_main,
-                                 same_page, section_of, simulate, simulate_raw, transcluded)
+from publisher.page_site import (EMBEDDED, SplitFile, crop, embed, index_text, labels, layout, level_of, page_text, pagelist, parse_page,
+                                 rebuild_main, same_page, scan_page, section_of, simulate, simulate_raw, transcluded)
 from publisher.page_split import PageSplitError, finish, partition, reorder, split_book
 from publisher.validation import document_structure
 
@@ -120,7 +120,7 @@ def load_job(work: Path) -> dict:
     job = json.loads((work / JOB).read_text(encoding="utf-8"))
     if job.get("seal") != _seal(job):
         raise PublicationError("工作檔準備好之後改過。請重新 prepare。")
-    wanted = {"index.wiki"} | {f"pages/{n:04d}.wiki" for n in job["sources"]}
+    wanted = {x["file"] for x in _indexes(job)} | {f"pages/{n:04d}.wiki" for n in job["sources"]}
     wanted |= {main[k] for main in job["mains"] for k in ("file", "whole", "previous")}
     if set(job["files"]) != wanted:
         raise PublicationError("工作檔清單唔齊。請重新 prepare。")
@@ -130,21 +130,28 @@ def load_job(work: Path) -> dict:
     for page, n in zip(job["pages"], job["sources"]):
         if (work / f"pages/{n:04d}.wiki").read_text(encoding="utf-8") != page_text(page, "帳號"):
             raise PublicationError(f"第 {n} 張審閱稿同寫入稿唔同。")
+    if job.get("parts"):
+        job["filename"] = SplitFile(job["parts"])
     return job
+
+
+def _indexes(job: dict) -> list[dict]:
+    return job.get("indexes") or [dict(title="Index:" + job["filename"], file="index.wiki", revision=job.get("index_revision"), begin=0)]
 
 
 def existing_pages(wiki, filename: str, numbers) -> dict[int, dict]:
     """Read current Page: entries in batches; missing pages are omitted."""
     out, numbers = {}, list(numbers)
+    where = {scan_page(filename, n).replace("_", " "): n for n in numbers}
     for i in range(0, len(numbers), 40):
         data = wiki.request({"action": "query", "prop": "revisions", "rvprop": "ids|content|user", "rvslots": "main",
-                             "titles": "|".join(f"Page:{filename}/{n}" for n in numbers[i:i + 40])}, post=True)
+                             "titles": "|".join(scan_page(filename, n) for n in numbers[i:i + 40])}, post=True)
         for entry in wiki._pages(data):
             if "missing" in entry:
                 continue
             rev = entry["revisions"][0]
             slot = rev["slots"]["main"]
-            out[int(entry["title"].rsplit("/", 1)[1])] = dict(revid=rev["revid"], user=rev.get("user"),
+            out[where[entry["title"]]] = dict(revid=rev["revid"], user=rev.get("user"),
                                                                 content=slot.get("content", slot.get("*", "")))
     return out
 
@@ -184,7 +191,7 @@ def keep_versions(work: Path, filename: str, values) -> None:
         match = re.fullmatch(r"(\d+):(\d+)", value)
         if not match:
             raise PublicationError("保留別人版本要寫「張:修訂號」。")
-        _write_journal(work, title=f"Page:{filename}/{match[1]}", state="保留", revid=int(match[2]))
+        _write_journal(work, title=scan_page(filename, int(match[1])), state="保留", revid=int(match[2]))
 
 
 def adopt_versions(work: Path, filename: str, values) -> None:
@@ -193,7 +200,7 @@ def adopt_versions(work: Path, filename: str, values) -> None:
         match = re.fullmatch(r"(\d+):(\d+)", value)
         if not match:
             raise PublicationError("接手別人版本要寫「張:修訂號」。")
-        _write_journal(work, title=f"Page:{filename}/{match[1]}", state="接手", revid=int(match[2]))
+        _write_journal(work, title=scan_page(filename, int(match[1])), state="接手", revid=int(match[2]))
 
 
 def compare_existing(wiki, work: Path, filename: str, wanted: dict[int, str]) -> dict:
@@ -202,7 +209,7 @@ def compare_existing(wiki, work: Path, filename: str, wanted: dict[int, str]) ->
     adopted = journal_rows(work, "接手")
     out = dict(present=present, improved=[], kept=[], update=[], conflict=[], deleted=[])
     for n, text in wanted.items():
-        name, row = f"Page:{filename}/{n}", present.get(n)
+        name, row = scan_page(filename, n), present.get(n)
         if row is None:
             if name in done:
                 out["deleted"].append(n)
@@ -563,8 +570,9 @@ def prepare(args) -> dict:
         raise PublicationError("共享資源張次唔係一對一。")
     account_login = _login(args.credentials)
     commons, wiki = account_login
-    remote = commons.file_info(filename)
-    _check_source(remote, row["共享資源SHA1"], len(pages))
+    filename = _scan_files(commons, row)
+    remote = commons.file_info(str(filename))
+    _check_files(commons, filename, row["共享資源SHA1"], len(pages))
     texts = _crop_images(pages, texts, choices, mapping, remote["width"])
     blank, excluded = decided.get("空白", {}), []
     empty = [p["scan"] for p in pages if not p["body"]]
@@ -636,8 +644,14 @@ def prepare(args) -> dict:
     keep_versions(work, filename, args.keep)
     adopt_versions(work, filename, getattr(args, "adopt", None))
     state = compare_existing(wiki, work, filename, wanted)
-    index_now = wiki.page("Index:" + filename)
-    own_index = "Index:" + filename in journal_rows(work, "完成")
+    indexes, own_index, at = [], True, 0
+    for k, (name, _, count) in enumerate(getattr(filename, "parts", None) or [(filename, "", len(pages))]):
+        now_ = wiki.page("Index:" + name)
+        own = "Index:" + name in journal_rows(work, "完成")
+        own_index = own_index and (own or now_["missing"])
+        indexes.append(dict(title="Index:" + name, file=f"index{'-' + str(k + 1) if k else ''}.wiki", exists=not now_["missing"],
+                            revision=now_["revid"] if "索引頁" in accepted else None, begin=at))
+        at += count
     account, _ = _identity(wiki)
     account = args.account or account
     watched = [f"User talk:{account}", *(f"Talk:{x['title']}" for x in mains), *(f"User talk:{x}" for x in args.watch or [])]
@@ -645,8 +659,8 @@ def prepare(args) -> dict:
     manual = [dict(scan=p["scan"], reason=m) for p in pages for m in p["manual"]]
     job = dict(schema=2, record=args.record, title=title, filename=filename, commons_sha1=row["共享資源SHA1"], sources=sources,
                source_sha256=digest(source), prepared_utc=now(), account=account,
-               mains=[{k: v for k, v in x.items() if k != "live"} for x in mains], watched=watched, unread=waiting, index_exists=not index_now["missing"],
-               index_revision=index_now["revid"] if "索引頁" in accepted else None,
+               mains=[{k: v for k, v in x.items() if k != "live"} for x in mains], watched=watched, unread=waiting, index_exists=any(x["exists"] for x in indexes),
+               indexes=indexes, parts=[list(x) for x in getattr(filename, "parts", [])],
                existing=sorted(state["present"]), improved=state["improved"], kept=state["kept"], update=state["update"],
                conflict=state["conflict"], deleted=state["deleted"], corrections=_collect(rebuilt, "corrections"),
                previous_sha256=digest(args.previous_text) if args.previous_text else None,
@@ -658,7 +672,7 @@ def prepare(args) -> dict:
                taken_down=_collect(rebuilt, "taken_down"), tail_images=_collect(rebuilt, "tail_images"), outdated=_collect(rebuilt, "outdated"), stale_notes=_collect(rebuilt, "stale_notes"),
                facsimiles_retired=[x[1] for x in _collect(rebuilt, "facsimiles_retired")], images_undecided=undecided, images_dropped=drop, blank=empty, blank_unchecked=unchecked, excluded=excluded,
                level_one=result["level_one"], manual=manual, pages=pages)
-    names = {"index.wiki": index}
+    names = {x["file"]: index if not x["begin"] else index_text(fields, f"<pagelist 1={x['begin'] + 1} />") for x in indexes}
     for main, row, text in zip(mains, rebuilt, texts):
         names |= {main["file"]: row["text"], main["whole"]: text, main["previous"]: main["live"]}
     names |= {f"pages/{n:04d}.wiki": text for n, text in wanted.items()}
@@ -679,7 +693,7 @@ def prepare(args) -> dict:
         (job["outdated"], "已換嘅主頁同新稿嘅嵌入範圍唔同"),
         (job["image_changes"] and "主頁圖片" not in accepted, "圖片次序或者說明有變"),
         (unchecked, "有空白張未對圖"),
-        (state["conflict"], "已有唔同嘅逐頁內容"), ([n for n in state["deleted"] if f"Page:{filename}/{n}" not in (args.recreate or [])], "寫過嘅逐頁頁面俾人刪咗"),
+        (state["conflict"], "已有唔同嘅逐頁內容"), ([n for n in state["deleted"] if scan_page(filename, n) not in (args.recreate or [])], "寫過嘅逐頁頁面俾人刪咗"),
         (job["index_exists"] and not own_index and "索引頁" not in accepted, "索引頁已經存在"),
         (job["differences"], "主頁現版同上次館稿有出入"),
         (job["stale_notes"] and "頁首說明" not in accepted, "頁首說明仲提到已移走嘅原圖"),
@@ -690,6 +704,22 @@ def prepare(args) -> dict:
     job["seal"] = _seal(job)
     json_write(work / JOB, job)
     return job
+
+
+def _scan_files(commons, row: dict) -> str:
+    """The scan's file name, or all its files in order when the book was uploaded in parts."""
+    more = row.get("續檔") or []
+    if not more:
+        return row["共享資源檔"]
+    return SplitFile([(x["共享資源檔"], x["共享資源SHA1"], int(commons.file_info(x["共享資源檔"]).get("pagecount") or 0)) for x in [row, *more]])
+
+
+def _check_files(commons, filename: str, sha1: str, pages: int) -> None:
+    parts = getattr(filename, "parts", None) or [(filename, sha1, pages)]
+    if sum(x[2] for x in parts) != pages:
+        raise PublicationError(f"原檔合共 {sum(x[2] for x in parts)} 張，館稿 {pages} 張，對唔上。")
+    for name, digest_, count in parts:
+        _check_source(commons.file_info(str(name)), digest_, count)
 
 
 def _check_source(remote, sha1: str, pages: int) -> None:
@@ -706,27 +736,26 @@ def publish(args) -> dict:
     if job["blockers"]:
         raise PublicationError("仲有阻滯：" + "；".join(job["blockers"]))
     commons, wiki = _login(args.credentials)
-    _check_source(commons.file_info(job["filename"]), job["commons_sha1"], len(job["pages"]))
+    _check_files(commons, job["filename"], job["commons_sha1"], len(job["pages"]))
     user, bot = _identity(wiki)
     if user != job["account"]:
         raise PublicationError(f"準備時指定帳號「{job['account']}」，而家登入嘅係「{user}」。")
     floor = FAST if bot else SLOW
     gap = args.gap if args.gap and args.gap >= floor else floor
     keep_versions(work, job["filename"], args.keep)
-    index = "Index:" + job["filename"]
     wanted = {n: page_text(p, user) for p, n in zip(job["pages"], job["sources"])}
 
     def guard():
         waiting = unread(wiki, job["watched"], args.talk_seen)
         if waiting:
             raise PublicationError("有新留言，停低等人睇：" + "、".join(waiting))
-        _check_source(commons.file_info(job["filename"]), job["commons_sha1"], len(job["pages"]))
+        _check_files(commons, job["filename"], job["commons_sha1"], len(job["pages"]))
 
     def survey() -> dict:
         state = compare_existing(wiki, work, job["filename"], wanted)
         if state["conflict"]:
             raise PublicationError(f"呢啲張有別人內容，睇過先用 --keep 張:修訂號 保留；清空咗嘅要先喺站上處理：{state['conflict'][:10]}")
-        gone = [n for n in state["deleted"] if f"Page:{job['filename']}/{n}" not in (args.recreate or [])]
+        gone = [n for n in state["deleted"] if scan_page(job["filename"], n) not in (args.recreate or [])]
         if gone:
             raise PublicationError(f"呢啲張寫過但而家冇咗，唔會自動重建：{gone[:20]}")
         return state
@@ -745,29 +774,37 @@ def publish(args) -> dict:
             _write_journal(work, title=title, state="完成", stage=args.stage, revid=result["revid"], status=result["status"])
         return result
 
-    current = wiki.page(index)
-    started = journal_rows(work)
-    if started.get(index, {}).get("state") == "準備寫" and not current["missing"] \
-            and current["content"].rstrip() == (work / "index.wiki").read_text(encoding="utf-8").rstrip():
-        _write_journal(work, title=index, state="完成", stage="index", revid=current["revid"], status="recovered")
+    started, indexes = journal_rows(work), _indexes(job)
+    for x in indexes:
+        x["now"], x["text"] = wiki.page(x["title"]), (work / x["file"]).read_text(encoding="utf-8")
+        if started.get(x["title"], {}).get("state") == "準備寫" and not x["now"]["missing"] and x["now"]["content"].rstrip() == x["text"].rstrip():
+            _write_journal(work, title=x["title"], state="完成", stage="index", revid=x["now"]["revid"], status="recovered")
     if args.stage == "index":
-        if index in journal_rows(work, "完成") and not (current["missing"] and index in (args.recreate or [])):
+        done = journal_rows(work, "完成")
+        left = [x for x in indexes if x["title"] not in done or x["now"]["missing"] and x["title"] in (args.recreate or [])]
+        if not left:
             raise PublicationError("索引頁已經寫過。")
-        return write(index, (work / "index.wiki").read_text(encoding="utf-8"), INDEX_SUMMARY, create_only=True,
-                     start_timestamp=job["prepared_utc"][:19] + "Z")
-    if current["missing"]:
-        raise PublicationError("要先建立索引頁。")
-    if index not in journal_rows(work, "完成") and current["revid"] != job.get("index_revision"):
-        raise PublicationError("索引頁唔係我方建立，亦未核准。重新 prepare 睇過先繼續。")
+        for x in left:
+            if x.get("revision") and x["now"]["revid"] == x["revision"]:
+                # An index someone else opened, read and approved in prepare: fill it in rather than leave it bare.
+                result = write(x["title"], x["text"], INDEX_SUMMARY, base_revision=x["revision"])
+            else:
+                result = write(x["title"], x["text"], INDEX_SUMMARY, create_only=True, start_timestamp=job["prepared_utc"][:19] + "Z")
+        return result
+    for x in indexes:
+        if x["now"]["missing"]:
+            raise PublicationError("要先建立索引頁。")
+        if x["title"] not in journal_rows(work, "完成") and x["now"]["revid"] != x.get("revision"):
+            raise PublicationError("索引頁唔係我方建立，亦未核准。重新 prepare 睇過先繼續。")
     for n, row in existing_pages(wiki, job["filename"], wanted).items():
-        name = f"Page:{job['filename']}/{n}"
+        name = scan_page(job["filename"], n)
         if started.get(name, {}).get("state") == "準備寫" and same_page(row["content"], wanted[n]):
             _write_journal(work, title=name, state="完成", stage="pages", revid=row["revid"], status="recovered")
     state = survey()
     if args.stage == "pages":
         todo = [n for n in job["sources"] if n not in state["present"] or n in state["update"]]
         for n in todo[: args.limit or None]:
-            name = f"Page:{job['filename']}/{n}"
+            name = scan_page(job["filename"], n)
             if n in state["update"]:
                 options, summary = dict(base_revision=state["present"][n]["revid"]), FIX_SUMMARY
             else:
@@ -813,7 +850,7 @@ def verify(args) -> dict:
     work = Path(args.workdir).resolve()
     job = load_job(work)
     commons, wiki = _login(args.credentials)
-    _check_source(commons.file_info(job["filename"]), job["commons_sha1"], len(job["pages"]))
+    _check_files(commons, job["filename"], job["commons_sha1"], len(job["pages"]))
     wanted = {n: page_text(p, "帳號") for p, n in zip(job["pages"], job["sources"])}
     state = compare_existing(wiki, work, job["filename"], wanted)
     present = state["present"]

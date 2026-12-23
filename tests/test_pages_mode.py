@@ -496,6 +496,11 @@ class NoteMarkTests(unittest.TestCase):
         self.assertEqual(note_marks_last(body), "文[^1]字[^2]\n<!-- scan 3 -->\n\n[^1]: 甲\n[^2]: 乙\n\n<!-- scan 4 -->\n\n## 下章\n")
         self.assertEqual(note_marks_last("[^1]: 甲<!-- scan 4 -->\n\n文"), "[^1]: 甲\n\n<!-- scan 4 -->\n\n文")
 
+    def test_scrolling_box_around_a_table_is_not_a_difference(self):
+        from publisher.page_site import differences
+        table = '{| class="wikitable"\n|-\n| 甲\n|}'
+        self.assertEqual(differences('文\n\n<div style="max-width:100%; overflow-x:auto;">\n' + table + "\n</div>\n\n尾", "文\n\n" + table + "\n\n尾"), [])
+
     def test_style_punctuation_is_not_a_difference(self):
         from publisher.page_site import differences
         self.assertEqual(differences('<td style="width:1%">   <b>甲</b>', '<td style="width:1%;"> <b>甲</b>'), [])

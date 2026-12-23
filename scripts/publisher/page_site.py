@@ -243,6 +243,9 @@ def differences(old: str, new: str, title: str = "", limit: int = 40, adopted: s
     copy) this is a three-way comparison: a change by others is settled only when the corrected copy
     makes the same change at the same place. The same words elsewhere in the book do not count.
     """
+    # Scrolling boxes around wide tables come off first; the clean-up below would hide them from the pattern.
+    old, new = _WRAP_RE.sub("", old), _WRAP_RE.sub("", new)
+    adopted = _WRAP_RE.sub("", adopted) if adopted is not None else None
     # Spaces inside heading marks are not shown to readers.
     old, new = (re.sub(r"(?m)^(={1,6})[ \t]*(\S.*?)[ \t]*\1[ \t]*$", r"\1 \2 \1", x) for x in (old, new))
     # A trailing semicolon in a style, or extra blanks between tags, changes nothing on the page.
